@@ -40,6 +40,7 @@ use xim::{AttributeName, Client, InputStyle, x11rb::X11rbClient};
 use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION};
 use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
+use super::focus::{self, WindowFocus};
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
@@ -84,6 +85,7 @@ pub(crate) struct WindowRef {
     refresh_state: Option<RefreshState>,
     last_visibility: Visibility,
     is_mapped: bool,
+    focus: WindowFocus,
 }
 
 impl WindowRef {
@@ -210,6 +212,8 @@ pub struct X11ClientState {
     pub(crate) windows: HashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
+    /// The window of each focus proxy.
+    focus_proxies: HashMap<xproto::Window, xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
@@ -268,6 +272,7 @@ impl X11ClientStatePtr {
         if state.keyboard_focused_window == Some(x_window) {
             state.keyboard_focused_window = None;
         }
+        state.focus_proxies.retain(|_, window| *window != x_window);
         if state.cursor_hidden_window == Some(x_window) {
             state.cursor_hidden_window = None;
         }
@@ -531,6 +536,7 @@ impl X11Connection {
                 windows: HashMap::default(),
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
+                focus_proxies: HashMap::default(),
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc,
@@ -670,6 +676,7 @@ impl X11Client {
             loop {
                 match xcb_connection.poll_for_event() {
                     Ok(Some(event)) => {
+                        let event = self.event_of_window(event);
                         match event {
                             Event::Expose(expose_event) => {
                                 windows_to_refresh.insert(expose_event.window);
@@ -749,6 +756,7 @@ impl X11Client {
             }
 
             for event in events.into_iter() {
+                self.record_user_time(&event);
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -797,6 +805,8 @@ impl X11Client {
                     }
                 }
             }
+
+            self.move_focus_to_targets();
 
             for x_window in windows_to_refresh {
                 let window = self
@@ -875,6 +885,190 @@ impl X11Client {
         }
     }
 
+    /// Reads a key of a focus proxy as a key of its window before the XIM filter, so the keyboard
+    /// focus window, the XIM client window and the XIM focus window stay the window.
+    fn event_of_window(&self, event: Event) -> Event {
+        let state = self.0.borrow();
+        match event {
+            Event::KeyPress(key) => match state.focus_proxies.get(&key.event) {
+                Some(&window) => Event::KeyPress(focus::key_event_of_window(key, window)),
+                None => Event::KeyPress(key),
+            },
+            Event::KeyRelease(key) => match state.focus_proxies.get(&key.event) {
+                Some(&window) => Event::KeyRelease(focus::key_event_of_window(key, window)),
+                None => Event::KeyRelease(key),
+            },
+            event => event,
+        }
+    }
+
+    /// Sets `_NET_WM_USER_TIME` of a window to the time of a key or a button press that it
+    /// receives, which a window manager compares with the time of an activation.
+    fn record_user_time(&self, event: &Event) {
+        let (x_window, time) = match event {
+            Event::KeyPress(key) => (key.event, key.time),
+            Event::XinputButtonPress(press)
+                if matches!(
+                    button_or_scroll_from_event_detail(press.detail),
+                    Some(ButtonOrScroll::Button(_))
+                ) =>
+            {
+                (press.event, press.time)
+            }
+            _ => return,
+        };
+        let state = self.0.borrow();
+        if state.windows.contains_key(&x_window) {
+            focus::set_user_time(&state.xcb_connection, x_window, time, &state.atoms).log_err();
+        }
+    }
+
+    /// Gives the focus to the target of the keyboard of each window that an `XI_FocusIn` of
+    /// this turn left the focus on, after the events of the turn, so a `WM_TAKE_FOCUS` among
+    /// them moves first with its own time. A window manager does not send `WM_TAKE_FOCUS` at
+    /// every activation, and none runs in some sessions.
+    fn move_focus_to_targets(&self) {
+        let mut state = self.0.borrow_mut();
+        let moves = state
+            .windows
+            .iter_mut()
+            .filter_map(|(x_window, window_ref)| {
+                let time = window_ref.focus.focus_in_on_window.take()?;
+                Some((*x_window, window_ref.focus.proxy, time))
+            })
+            .collect::<Vec<_>>();
+        for (x_window, proxy, time) in moves {
+            match focus::move_focus_from_window(
+                &state.xcb_connection,
+                x_window,
+                proxy,
+                &state.atoms,
+                time,
+            ) {
+                Ok(true) => {
+                    if let Some(window_ref) = state.windows.get_mut(&x_window) {
+                        window_ref.focus.record_activation(time);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => log::error!(
+                    "x11: cannot give the focus of window {x_window:#x} to the target of its keyboard: {error:#}"
+                ),
+            }
+        }
+    }
+
+    /// Answers `WM_TAKE_FOCUS` of the Locally Active model of ICCCM 4.1.7: records its time as
+    /// the time of the activation and gives the focus to the target of the keyboard with it.
+    fn take_focus(&self, x_window: xproto::Window, time: xproto::Timestamp) {
+        let mut state = self.0.borrow_mut();
+        let Some(window_ref) = state.windows.get_mut(&x_window) else {
+            return;
+        };
+        window_ref.focus.record_activation(time);
+        let proxy = window_ref.focus.proxy;
+        let result = focus::read_focus_target(&state.xcb_connection, x_window, proxy, &state.atoms)
+            .and_then(|target| focus::give_focus(&state.xcb_connection, target, time));
+        if let Err(error) = result {
+            log::error!("x11: cannot take the focus for window {x_window:#x}: {error:#}");
+        }
+    }
+
+    /// Gives the focus to the new target of the keyboard of a window while the focus lies in
+    /// the window, with the time of its last activation.
+    fn focus_target_changed(&self, x_window: xproto::Window) {
+        let state = self.0.borrow();
+        let Some(window_ref) = state.windows.get(&x_window) else {
+            return;
+        };
+        if !window_ref.focus.focused {
+            return;
+        }
+        let time = window_ref
+            .focus
+            .activation_time
+            .unwrap_or(x11rb::CURRENT_TIME);
+        let result = focus::read_focus_target(
+            &state.xcb_connection,
+            x_window,
+            window_ref.focus.proxy,
+            &state.atoms,
+        )
+        .and_then(|target| focus::give_focus(&state.xcb_connection, target, time));
+        if let Err(error) = result {
+            log::error!(
+                "x11: cannot give the focus of window {x_window:#x} to its new target: {error:#}"
+            );
+        }
+    }
+
+    /// The window is active from an `XI_FocusIn` with a detail other than `NotifyInferior`;
+    /// the input method and the AccessKit focus follow the focus of the proxy.
+    fn handle_focus_in(&self, event: xinput::FocusInEvent) -> Option<()> {
+        if !focus::is_handled_mode(event.mode) {
+            return None;
+        }
+        let mut state = self.0.borrow_mut();
+        if let Some(&x_window) = state.focus_proxies.get(&event.event) {
+            if let Some(handler) = state.xim_handler.as_mut() {
+                handler.window = x_window;
+            }
+            drop(state);
+            self.enable_ime();
+            self.get_window(x_window)?.set_accessibility_focus(true);
+            return Some(());
+        }
+        let window_ref = state.windows.get_mut(&event.event)?;
+        if focus::leaves_focus_on_window(event.detail) {
+            window_ref.focus.focus_in_on_window = Some(event.time);
+        }
+        if event.detail == xinput::NotifyDetail::INFERIOR {
+            return Some(());
+        }
+        window_ref.focus.focused = true;
+        let window = window_ref.window.clone();
+        state.keyboard_focused_window = Some(event.event);
+        drop(state);
+        window.set_active(true);
+        Some(())
+    }
+
+    /// The window is inactive from an `XI_FocusOut` with a detail other than `NotifyInferior`;
+    /// an `XI_FocusOut` of the proxy ends the composition and the AccessKit focus.
+    fn handle_focus_out(&self, event: xinput::FocusOutEvent) -> Option<()> {
+        if !focus::is_handled_mode(event.mode) {
+            return None;
+        }
+        let mut state = self.0.borrow_mut();
+        if let Some(&x_window) = state.focus_proxies.get(&event.event) {
+            if let Some(compose_state) = state.compose_state.as_mut() {
+                compose_state.reset();
+            }
+            state.pre_edit_text.take();
+            drop(state);
+            self.reset_ime();
+            let window = self.get_window(x_window)?;
+            window.handle_ime_delete();
+            window.set_accessibility_focus(false);
+            return Some(());
+        }
+        if event.detail == xinput::NotifyDetail::INFERIOR {
+            return Some(());
+        }
+        let window_ref = state.windows.get_mut(&event.event)?;
+        window_ref.focus.focused = false;
+        let window = window_ref.window.clone();
+        // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
+        reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+        if state.keyboard_focused_window == Some(event.event) {
+            state.keyboard_focused_window = None;
+        }
+        state.restore_cursor_after_hide();
+        drop(state);
+        window.set_active(false);
+        Some(())
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
@@ -909,7 +1103,19 @@ impl X11Client {
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
                 let [atom, arg1, arg2, arg3, arg4] = event.data.as_data32();
-                let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
+                let (delete_window_atom, protocols_atom, take_focus_atom) = {
+                    let atoms = &self.0.borrow().atoms;
+                    (
+                        atoms.WM_DELETE_WINDOW,
+                        atoms.WM_PROTOCOLS,
+                        atoms.WM_TAKE_FOCUS,
+                    )
+                };
+
+                if event.type_ == protocols_atom && atom == take_focus_atom {
+                    self.take_focus(event.window, arg1);
+                    return Some(());
+                }
 
                 if atom == delete_window_atom {
                     if window.should_close() {
@@ -1057,38 +1263,21 @@ impl X11Client {
                     .log_err();
             }
             Event::PropertyNotify(event) => {
+                if event.atom == self.0.borrow().atoms._GPUI_FOCUS_TARGET {
+                    self.focus_target_changed(event.window);
+                    return Some(());
+                }
                 let window = self.get_window(event.window)?;
                 window
                     .property_notify(event)
                     .context("X11: Failed to handle property notify")
                     .log_err();
             }
-            Event::FocusIn(event) => {
-                let window = self.get_window(event.event)?;
-                window.set_active(true);
-                let mut state = self.0.borrow_mut();
-                state.keyboard_focused_window = Some(event.event);
-                if let Some(handler) = state.xim_handler.as_mut() {
-                    handler.window = event.event;
-                }
-                drop(state);
-                self.enable_ime();
+            Event::XinputFocusIn(event) => {
+                self.handle_focus_in(event);
             }
-            Event::FocusOut(event) => {
-                let window = self.get_window(event.event)?;
-                window.set_active(false);
-                let mut state = self.0.borrow_mut();
-                // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
-                reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
-                state.keyboard_focused_window = None;
-                if let Some(compose_state) = state.compose_state.as_mut() {
-                    compose_state.reset();
-                }
-                state.pre_edit_text.take();
-                state.restore_cursor_after_hide();
-                drop(state);
-                self.reset_ime();
-                window.handle_ime_delete();
+            Event::XinputFocusOut(event) => {
+                self.handle_focus_out(event);
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1748,11 +1937,14 @@ impl X11Client {
         .log_err();
         xcb_flush(&state.xcb_connection);
 
+        let focus_proxy = window.0.state.borrow().focus_proxy;
+        state.focus_proxies.insert(focus_proxy, x_window);
         let window_ref = WindowRef {
             window: window.0.clone(),
             refresh_state: None,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
+            focus: WindowFocus::new(focus_proxy),
         };
 
         state.windows.insert(x_window, window_ref);
