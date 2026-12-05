@@ -3,6 +3,7 @@ mod clipboard;
 mod crtc;
 mod display;
 mod event;
+mod focus;
 mod window;
 mod xim_handler;
 

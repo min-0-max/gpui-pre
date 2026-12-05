@@ -33,7 +33,7 @@ use std::{
     cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
 };
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, focus};
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -59,6 +59,7 @@ x11rb::atom_manager! {
         WM_DELETE_WINDOW,
         WM_CHANGE_STATE,
         WM_TRANSIENT_FOR,
+        WM_TAKE_FOCUS,
         _NET_WM_PID,
         _NET_WM_NAME,
         _NET_WM_ICON,
@@ -84,6 +85,9 @@ x11rb::atom_manager! {
         _GTK_FRAME_EXTENTS,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
+        _NET_WM_USER_TIME,
+        _GPUI_FOCUS_PROXY,
+        _GPUI_FOCUS_TARGET,
     }
 }
 
@@ -292,6 +296,8 @@ pub struct X11WindowState {
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    /// The focus proxy of the window, a child window that the window destroys with it.
+    pub(crate) focus_proxy: xproto::Window,
 }
 
 impl X11WindowState {
@@ -520,7 +526,6 @@ impl X11WindowState {
             .event_mask(
                 xproto::EventMask::EXPOSURE
                     | xproto::EventMask::STRUCTURE_NOTIFY
-                    | xproto::EventMask::FOCUS_CHANGE
                     | xproto::EventMask::KEY_PRESS
                     | xproto::EventMask::KEY_RELEASE
                     | xproto::EventMask::PROPERTY_CHANGE
@@ -696,8 +701,22 @@ impl X11WindowState {
                     x_window,
                     atoms.WM_PROTOCOLS,
                     xproto::AtomEnum::ATOM,
-                    &[atoms.WM_DELETE_WINDOW, atoms._NET_WM_SYNC_REQUEST],
+                    &[
+                        atoms.WM_DELETE_WINDOW,
+                        atoms._NET_WM_SYNC_REQUEST,
+                        atoms.WM_TAKE_FOCUS,
+                    ],
                 ),
+            )?;
+
+            // The Locally Active model of ICCCM 4.1.7: the input hint and WM_TAKE_FOCUS, with
+            // which a window manager gives the window the focus, and the client moves it to the
+            // target of its keyboard (focus.rs).
+            let mut hints = WmHints::new();
+            hints.input = Some(true);
+            check_reply(
+                || "X11 ChangeProperty for WM_HINTS failed.",
+                hints.set(xcb, x_window),
             )?;
 
             get_reply(
@@ -721,11 +740,15 @@ impl X11WindowState {
                 ),
             )?;
 
+            // The focus events are XInput 2 events, which carry the time, the detail and the
+            // mode, in this one selection: a second selection of the same device replaces it.
             let mut xi_event_mask = xinput::XIEventMask::MOTION
                 | xinput::XIEventMask::BUTTON_PRESS
                 | xinput::XIEventMask::BUTTON_RELEASE
                 | xinput::XIEventMask::ENTER
-                | xinput::XIEventMask::LEAVE;
+                | xinput::XIEventMask::LEAVE
+                | xinput::XIEventMask::FOCUS_IN
+                | xinput::XIEventMask::FOCUS_OUT;
             if supports_xinput_gestures {
                 // x11rb 0.13 doesn't define XIEventMask constants for gesture
                 // events, so we construct them from the event opcodes (each
@@ -758,6 +781,8 @@ impl X11WindowState {
                     }],
                 ),
             )?;
+
+            let focus_proxy = focus::create_focus_proxy(xcb, x_window, atoms)?;
 
             xcb_flush(xcb);
 
@@ -863,6 +888,7 @@ impl X11WindowState {
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
+                focus_proxy,
             })
         });
 
@@ -1372,6 +1398,11 @@ impl X11WindowStatePtr {
             fun(focus);
             self.callbacks.borrow_mut().active_status_change = Some(fun);
         }
+    }
+
+    /// Sets the AccessKit focus state, which follows the focus of the proxy: while a child
+    /// window of another client holds the keyboard, no element of the window has the focus.
+    pub fn set_accessibility_focus(&self, focus: bool) {
         if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
             adapter.update_window_focus_state(focus);
         }
