@@ -1,5 +1,6 @@
 mod client;
 mod clipboard;
+mod crtc;
 mod display;
 mod event;
 mod window;
