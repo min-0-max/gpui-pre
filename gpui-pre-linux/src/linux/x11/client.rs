@@ -24,6 +24,7 @@ use x11rb::{
     connection::{Connection, RequestConnection},
     cursor,
     errors::ConnectionError,
+    protocol::present::ConnectionExt as _,
     protocol::randr::ConnectionExt as _,
     protocol::xinput::ConnectionExt,
     protocol::xkb::ConnectionExt as _,
@@ -31,7 +32,7 @@ use x11rb::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
         ConnectionExt as _, EventMask, Visibility,
     },
-    protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
+    protocol::{Event, dri3, present, randr, render, xinput, xkb, xproto},
     resource_manager::Database,
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
@@ -40,6 +41,7 @@ use xim::{AttributeName, Client, InputStyle, x11rb::X11rbClient};
 use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION};
 use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
+use super::crtc::{self, Crtc, FramePacing};
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
@@ -81,7 +83,11 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
-    refresh_state: Option<RefreshState>,
+    /// What paces the frames of the window while it is visible, read when it
+    /// became visible, when it was configured and when a CRTC changed.
+    /// `None` while the window is hidden.
+    pacing: Option<FramePacing>,
+    refresh: Refresh,
     last_visibility: Visibility,
     is_mapped: bool,
 }
@@ -111,14 +117,15 @@ impl Deref for WindowRef {
     }
 }
 
-enum RefreshState {
-    Hidden {
-        refresh_rate: Duration,
-    },
-    PeriodicRefresh {
-        refresh_rate: Duration,
-        event_loop_token: RegistrationToken,
-    },
+/// The source that draws the frames of a window.
+enum Refresh {
+    /// The window is hidden, or no source can pace it.
+    None,
+    /// A timer at the refresh period of the CRTC that holds the window.
+    Timer(RegistrationToken),
+    /// The Present `NotifyMSC` request with this serial, whose completion
+    /// draws the next frame and sends the next request.
+    Presentation { serial: u32 },
 }
 
 #[derive(Debug)]
@@ -208,6 +215,12 @@ pub struct X11ClientState {
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
     pub(crate) windows: HashMap<xproto::Window, WindowRef>,
+    /// The enabled CRTCs of the screen, read at the start and on each RandR
+    /// screen change and CRTC change event.
+    crtcs: Vec<Crtc>,
+    supports_present: bool,
+    /// The serial of the last Present `NotifyMSC` request of the client.
+    present_serial: u32,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
     pub(crate) xkb: xkbc::State,
@@ -256,9 +269,7 @@ impl X11ClientStatePtr {
         let mut state = client.0.borrow_mut();
 
         if let Some(window_ref) = state.windows.remove(&x_window)
-            && let Some(RefreshState::PeriodicRefresh {
-                event_loop_token, ..
-            }) = window_ref.refresh_state
+            && let Refresh::Timer(event_loop_token) = window_ref.refresh
         {
             state.loop_handle.remove(event_loop_token);
         }
@@ -343,12 +354,12 @@ impl Drop for X11Connection {
         let refresh_tokens = state
             .windows
             .values_mut()
-            .filter_map(|window| match window.refresh_state.take() {
-                Some(RefreshState::PeriodicRefresh {
-                    event_loop_token, ..
-                }) => Some(event_loop_token),
-                _ => None,
-            })
+            .filter_map(
+                |window| match std::mem::replace(&mut window.refresh, Refresh::None) {
+                    Refresh::Timer(event_loop_token) => Some(event_loop_token),
+                    Refresh::None | Refresh::Presentation { .. } => None,
+                },
+            )
             .collect::<Vec<_>>();
         for token in refresh_tokens {
             state.loop_handle.remove(token);
@@ -383,6 +394,7 @@ impl X11Connection {
             .with_context(|| format!("failed to connect to X server {display:?}"))?;
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
+        xcb_connection.prefetch_extension_information(present::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(xinput::X11_EXTENSION_NAME)?;
 
@@ -406,6 +418,16 @@ impl X11Connection {
             xinput_version.minor_version,
             supports_xinput_gestures,
         );
+
+        let supports_present = xcb_connection
+            .extension_information(present::X11_EXTENSION_NAME)?
+            .is_some();
+        if supports_present {
+            get_reply(
+                || "Present QueryVersion failed",
+                xcb_connection.present_query_version(1, 0),
+            )?;
+        }
 
         let pointer_device_states =
             current_pointer_device_states(&xcb_connection, &BTreeMap::new()).unwrap_or_default();
@@ -529,6 +551,9 @@ impl X11Connection {
                 resource_database,
                 atoms,
                 windows: HashMap::default(),
+                crtcs: Vec::new(),
+                supports_present,
+                present_serial: 0,
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
                 xkb: xkb_state,
@@ -558,6 +583,15 @@ impl X11Connection {
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
         connection.register_sources(&handle, background_executor)?;
+        {
+            // The selection precedes the reading, so no change falls between them.
+            let mut state = connection.0.0.borrow_mut();
+            let root = state.root();
+            crtc::select_crtc_changes(state.xcb_connection.as_ref(), root)
+                .context("x11: cannot select the RandR changes of the CRTCs")
+                .log_err();
+            state.read_crtcs();
+        }
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -883,6 +917,17 @@ impl X11Client {
             .map(|window_reference| window_reference.window.clone())
     }
 
+    /// Reads the CRTCs again after RandR announced a change of the screen or
+    /// of a CRTC, and paces each window by the CRTC that now holds it.
+    fn crtcs_changed(&self) {
+        let mut state = self.0.borrow_mut();
+        state.read_crtcs();
+        let windows = state.windows.keys().copied().collect::<Vec<_>>();
+        for x_window in windows {
+            state.update_refresh_loop(x_window);
+        }
+    }
+
     fn handle_event(&self, event: Event) -> Option<()> {
         match event {
             Event::UnmapNotify(event) => {
@@ -1055,6 +1100,33 @@ impl X11Client {
                     .set_bounds(bounds)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+                // A move or a resize can place the window on another CRTC.
+                self.0.borrow_mut().update_refresh_loop(event.window);
+            }
+            Event::RandrScreenChangeNotify(_) => self.crtcs_changed(),
+            Event::RandrNotify(event) if event.sub_code == randr::Notify::CRTC_CHANGE => {
+                self.crtcs_changed();
+            }
+            Event::PresentCompleteNotify(event) => {
+                let mut state = self.0.borrow_mut();
+                let window_ref = state.windows.get(&event.window)?;
+                // A completion of a request that an earlier pacing sent draws nothing.
+                if !matches!(window_ref.refresh, Refresh::Presentation { serial } if serial == event.serial)
+                {
+                    return None;
+                }
+                let window = window_ref.window.clone();
+                let refresh = state.request_presentation(event.window);
+                if let Some(window_ref) = state.windows.get_mut(&event.window) {
+                    window_ref.refresh = refresh;
+                }
+                drop(state);
+                window.refresh(RequestFrameOptions {
+                    require_presentation: false,
+                    force_render: false,
+                    signal_at: PlatformFrameSignal::capture(Instant::now),
+                    signal_source: FrameRequestSource::NativeCallback,
+                });
             }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
@@ -1748,9 +1820,25 @@ impl X11Client {
         .log_err();
         xcb_flush(&state.xcb_connection);
 
+        if state.supports_present {
+            let event_id = state
+                .xcb_connection
+                .generate_id()
+                .context("X11: Failed to generate Present event ID")?;
+            check_reply(
+                || "Failed to select Present complete events",
+                state.xcb_connection.present_select_input(
+                    event_id,
+                    x_window,
+                    present::EventMask::COMPLETE_NOTIFY,
+                ),
+            )?;
+        }
+
         let window_ref = WindowRef {
             window: window.0.clone(),
-            refresh_state: None,
+            pacing: None,
+            refresh: Refresh::None,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
         };
@@ -1972,84 +2060,109 @@ impl X11ClientState {
         self.xim_handler = Some(xim_handler);
     }
 
+    fn root(&self) -> xproto::Window {
+        self.xcb_connection.setup().roots[self.x_root_index].root
+    }
+
+    /// Reads the enabled CRTCs of the screen. A failed reading leaves no
+    /// CRTC, so the presentation paces every window.
+    fn read_crtcs(&mut self) {
+        let root = self.root();
+        self.crtcs = crtc::read_crtcs(self.xcb_connection.as_ref(), root)
+            .context("x11: cannot read the CRTCs of the screen, so the completions of Present requests pace every window")
+            .log_err()
+            .unwrap_or_default();
+        log::info!("x11: the CRTCs of the screen are {:?}", self.crtcs);
+    }
+
+    /// Reads what paces the frames of `x_window`: the refresh period of the
+    /// CRTC that holds it, or the presentation when that CRTC reports no
+    /// rate or no CRTC holds it. The rate of a display is never assumed, so
+    /// a window without one follows the vertical blank that the X server
+    /// gives it through Present.
+    fn read_frame_pacing(&self, x_window: xproto::Window) -> FramePacing {
+        match crtc::read_window_frame(self.xcb_connection.as_ref(), x_window, self.root()) {
+            Ok(frame) => crtc::frame_pacing(frame, &self.crtcs),
+            Err(error) => {
+                log::error!(
+                    "x11: cannot read the frame of window {x_window:#x}, so the completions of Present requests pace its frames: {error:#}"
+                );
+                FramePacing::Presentation { crtc: None }
+            }
+        }
+    }
+
+    /// Starts, keeps or ends the source that draws the frames of `x_window`
+    /// for its visibility and the CRTC that holds it.
     fn update_refresh_loop(&mut self, x_window: xproto::Window) {
+        let Some(window_ref) = self.windows.get(&x_window) else {
+            return;
+        };
+        let pacing = window_ref
+            .visibility()
+            .is_visible()
+            .then(|| self.read_frame_pacing(x_window));
         let Some(window_ref) = self.windows.get_mut(&x_window) else {
             return;
         };
-        let is_visible = window_ref.visibility().is_visible();
-        match (is_visible, window_ref.refresh_state.take()) {
-            (false, refresh_state @ Some(RefreshState::Hidden { .. }))
-            | (false, refresh_state @ None)
-            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
-                window_ref.refresh_state = refresh_state;
-            }
-            (
-                false,
-                Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                }),
-            ) => {
-                self.loop_handle.remove(event_loop_token);
-                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
-            }
-            (true, Some(RefreshState::Hidden { refresh_rate })) => {
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
-            }
-            (true, None) => {
-                let Some(screen_resources) = get_reply(
-                    || "Failed to get screen resources",
-                    self.xcb_connection
-                        .randr_get_screen_resources_current(x_window),
-                )
-                .log_err() else {
-                    return;
-                };
-
-                // Ideally this would be re-queried when the window changes screens, but there
-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
-                // updated when screen configurations change.
-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
-                    let crtc_info = self
-                        .xcb_connection
-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                        .ok()?
-                        .reply()
-                        .ok()?;
-
-                    screen_resources
-                        .modes
-                        .iter()
-                        .find(|m| m.id == crtc_info.mode)
-                });
-                let refresh_rate = match mode_info {
-                    Some(mode_info) => mode_refresh_rate(mode_info),
-                    None => {
-                        log::error!(
-                            "Failed to get screen mode info from xrandr, \
-                            defaulting to 60hz refresh rate."
-                        );
-                        Duration::from_micros(1_000_000 / 60)
-                    }
-                };
-
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
-            }
+        if window_ref.pacing == pacing {
+            return;
         }
+        window_ref.pacing = pacing;
+        if let Refresh::Timer(event_loop_token) =
+            std::mem::replace(&mut window_ref.refresh, Refresh::None)
+        {
+            self.loop_handle.remove(event_loop_token);
+        }
+        let refresh = match pacing {
+            None => Refresh::None,
+            Some(FramePacing::Crtc { crtc, period }) => {
+                log::info!(
+                    "x11: window {x_window:#x} paces its frames by CRTC {crtc} every {period:?}"
+                );
+                Refresh::Timer(self.start_refresh_loop(x_window, period))
+            }
+            Some(FramePacing::Presentation { crtc }) => {
+                match crtc {
+                    Some(crtc) => log::info!(
+                        "x11: CRTC {crtc} of window {x_window:#x} reports no refresh rate, so the completions of Present requests pace its frames"
+                    ),
+                    None => log::info!(
+                        "x11: no CRTC holds window {x_window:#x}, so the completions of Present requests pace its frames"
+                    ),
+                }
+                self.request_presentation(x_window)
+            }
+        };
+        if let Some(window_ref) = self.windows.get_mut(&x_window) {
+            window_ref.refresh = refresh;
+        }
+    }
+
+    /// Sends a Present `NotifyMSC` request for the next vertical blank of
+    /// `x_window`, whose completion draws the next frame.
+    fn request_presentation(&mut self, x_window: xproto::Window) -> Refresh {
+        if !self.supports_present {
+            log::error!(
+                "x11: the X server has no Present extension, so no source paces the frames of window {x_window:#x} and it draws only on Expose"
+            );
+            return Refresh::None;
+        }
+        self.present_serial = self.present_serial.wrapping_add(1);
+        let serial = self.present_serial;
+        // With the divisor 1 and the remainder 0, the X server completes the
+        // request at the next MSC after the current one.
+        let sent = self
+            .xcb_connection
+            .present_notify_msc(x_window, serial, 0, 1, 0)
+            .map_err(handle_connection_error)
+            .with_context(|| format!("x11: Present NotifyMSC of window {x_window:#x} failed"))
+            .log_err();
+        if sent.is_none() {
+            return Refresh::None;
+        }
+        xcb_flush(&self.xcb_connection);
+        Refresh::Presentation { serial }
     }
 
     #[must_use]
@@ -2223,19 +2336,6 @@ impl X11ClientState {
         .log_err();
         self.xcb_connection.flush().log_err();
     }
-}
-
-// Adapted from:
-// https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
-pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
-    if mode.dot_clock == 0 || mode.htotal == 0 || mode.vtotal == 0 {
-        return Duration::from_millis(16);
-    }
-
-    let millihertz = mode.dot_clock as u64 * 1_000 / (mode.htotal as u64 * mode.vtotal as u64);
-    let micros = 1_000_000_000 / millihertz;
-    log::info!("Refreshing every {}ms", micros / 1_000);
-    Duration::from_micros(micros)
 }
 
 /// Applies a mapped/obscured change to the refresh loop and reports the
