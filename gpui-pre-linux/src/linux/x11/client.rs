@@ -218,7 +218,14 @@ pub struct X11ClientState {
     /// The enabled CRTCs of the screen, read at the start and on each RandR
     /// screen change and CRTC change event.
     crtcs: Vec<Crtc>,
-    supports_present: bool,
+    /// The connection that selects and requests the Present events that pace
+    /// the windows, when the X server has the Present extension. Only the
+    /// event loop reads it. The Vulkan driver of the renderer reads the main
+    /// connection on threads of its own, and a read of another thread moves an
+    /// event of the main connection into the queue of xcb without leaving the
+    /// connection readable, so a completion there would wake no loop and the
+    /// frames that it paces would stop.
+    presentation_connection: Option<Rc<XCBConnection>>,
     /// The serial of the last Present `NotifyMSC` request of the client.
     present_serial: u32,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
@@ -422,12 +429,24 @@ impl X11Connection {
         let supports_present = xcb_connection
             .extension_information(present::X11_EXTENSION_NAME)?
             .is_some();
-        if supports_present {
+        let presentation_connection = if supports_present {
+            let (connection, _) = XCBConnection::connect(Some(&display_name)).with_context(
+                || format!("failed to connect the presentation connection to X server {display:?}"),
+            )?;
+            // The extension information is read here, so no later request of
+            // this connection waits for a reply, which would read the Present
+            // events into the queue of xcb outside the event source.
+            connection
+                .extension_information(present::X11_EXTENSION_NAME)?
+                .context("the presentation connection has no Present extension")?;
             get_reply(
                 || "Present QueryVersion failed",
-                xcb_connection.present_query_version(1, 0),
+                connection.present_query_version(1, 0),
             )?;
-        }
+            Some(Rc::new(connection))
+        } else {
+            None
+        };
 
         let pointer_device_states =
             current_pointer_device_states(&xcb_connection, &BTreeMap::new()).unwrap_or_default();
@@ -552,7 +571,7 @@ impl X11Connection {
                 atoms,
                 windows: HashMap::default(),
                 crtcs: Vec::new(),
-                supports_present,
+                presentation_connection,
                 present_serial: 0,
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
@@ -625,6 +644,7 @@ impl X11Client {
                     move |_readiness, _, _| {
                         if let Some(client) = this.get_client() {
                             client.process_x11_events(&xcb_connection)?;
+                            client.drain_presentation_events()?;
                         }
                         Ok(calloop::PostAction::Continue)
                     }
@@ -632,6 +652,31 @@ impl X11Client {
             )
             .map_err(|err| anyhow!("Failed to initialize X11 event source: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
+
+        let presentation_connection = self.0.borrow().presentation_connection.clone();
+        if let Some(connection) = presentation_connection {
+            // Safety: Safe if xcb::Connection always returns a valid fd
+            let fd = unsafe { FdWrapper::new(Rc::clone(&connection)) };
+            let token = handle
+                .insert_source(
+                    Generic::new_with_error::<EventHandlerError>(
+                        fd,
+                        calloop::Interest::READ,
+                        calloop::Mode::Level,
+                    ),
+                    {
+                        let this = this.clone();
+                        move |_readiness, _, _| {
+                            if let Some(client) = this.get_client() {
+                                client.process_presentation_events(&connection)?;
+                            }
+                            Ok(calloop::PostAction::Continue)
+                        }
+                    },
+                )
+                .map_err(|err| anyhow!("Failed to initialize X11 presentation source: {err:?}"))?;
+            self.0.borrow_mut().registrations.push(token);
+        }
 
         let token = handle
             .insert_source(XDPEventSource::new(&background_executor), {
@@ -674,6 +719,7 @@ impl X11Client {
         common.borrow_mut().after_runnable = Some(Rc::new(move || {
             if let Some(client) = this.get_client() {
                 client.process_x11_events(&xcb_connection).log_err();
+                client.drain_presentation_events().log_err();
             }
         }));
         Ok(())
@@ -685,6 +731,46 @@ impl X11Client {
 
     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
         self.0.borrow().graphical_environment.clone()
+    }
+
+    /// Handles the events that the presentation connection holds in the queue
+    /// of xcb. A flush of a request that the main thread sends outside the
+    /// presentation source can read the socket when xcb cannot write, and the
+    /// events that it reads then leave the connection without a readable fd.
+    fn drain_presentation_events(&self) -> Result<(), EventHandlerError> {
+        let connection = self.0.borrow().presentation_connection.clone();
+        match connection {
+            Some(connection) => self.process_presentation_events(&connection),
+            None => Ok(()),
+        }
+    }
+
+    /// Handles the events of the presentation connection, which are the
+    /// Present completions that pace the windows and the errors of its
+    /// requests.
+    fn process_presentation_events(
+        &self,
+        connection: &XCBConnection,
+    ) -> Result<(), EventHandlerError> {
+        loop {
+            match connection.poll_for_event() {
+                Ok(Some(Event::Error(error))) => {
+                    log::error!("x11: a request of the presentation connection failed: {error:?}");
+                }
+                Ok(Some(event)) => {
+                    self.handle_event(event);
+                }
+                Ok(None) => return Ok(()),
+                Err(err @ ConnectionError::IoError(..)) => {
+                    return Err(EventHandlerError::from(err));
+                }
+                Err(err) => {
+                    let err = handle_connection_error(err);
+                    log::warn!("error while polling for X11 presentation events: {err:?}");
+                    return Ok(());
+                }
+            }
+        }
     }
 
     pub fn process_x11_events(
@@ -1820,19 +1906,19 @@ impl X11Client {
         .log_err();
         xcb_flush(&state.xcb_connection);
 
-        if state.supports_present {
-            let event_id = state
-                .xcb_connection
+        if let Some(connection) = state.presentation_connection.clone() {
+            let event_id = connection
                 .generate_id()
                 .context("X11: Failed to generate Present event ID")?;
-            check_reply(
-                || "Failed to select Present complete events",
-                state.xcb_connection.present_select_input(
-                    event_id,
-                    x_window,
-                    present::EventMask::COMPLETE_NOTIFY,
-                ),
-            )?;
+            // The request is not checked, because a wait for its reply would
+            // read the completions of the other windows into the queue of xcb
+            // outside the event source; its error arrives as an event there.
+            connection
+                .present_select_input(event_id, x_window, present::EventMask::COMPLETE_NOTIFY)
+                .map_err(handle_connection_error)
+                .context("X11: Failed to select Present complete events")?
+                .ignore_error();
+            xcb_flush(&connection);
         }
 
         let window_ref = WindowRef {
@@ -2142,18 +2228,17 @@ impl X11ClientState {
     /// Sends a Present `NotifyMSC` request for the next vertical blank of
     /// `x_window`, whose completion draws the next frame.
     fn request_presentation(&mut self, x_window: xproto::Window) -> Refresh {
-        if !self.supports_present {
+        let Some(connection) = self.presentation_connection.clone() else {
             log::error!(
                 "x11: the X server has no Present extension, so no source paces the frames of window {x_window:#x} and it draws only on Expose"
             );
             return Refresh::None;
-        }
+        };
         self.present_serial = self.present_serial.wrapping_add(1);
         let serial = self.present_serial;
         // With the divisor 1 and the remainder 0, the X server completes the
         // request at the next MSC after the current one.
-        let sent = self
-            .xcb_connection
+        let sent = connection
             .present_notify_msc(x_window, serial, 0, 1, 0)
             .map_err(handle_connection_error)
             .with_context(|| format!("x11: Present NotifyMSC of window {x_window:#x} failed"))
@@ -2161,7 +2246,7 @@ impl X11ClientState {
         if sent.is_none() {
             return Refresh::None;
         }
-        xcb_flush(&self.xcb_connection);
+        xcb_flush(&connection);
         Refresh::Presentation { serial }
     }
 
