@@ -6265,4 +6265,95 @@ mod tests {
                 .collect::<Vec<_>>()
         );
     }
+
+    struct TrackGrids;
+
+    impl Render for TrackGrids {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            use crate::{GridTrack, TrackSize, TrackSizing};
+            let cell = |name: &'static str| {
+                div()
+                    .debug_selector(move || name.to_string())
+                    .w_full()
+                    .h(px(10.))
+            };
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .debug_selector(|| "fixed".to_string())
+                        .w(px(300.))
+                        .grid()
+                        .grid_template_cols([
+                            GridTrack::length(px(100.)),
+                            GridTrack::fr(1.),
+                            GridTrack::length(px(50.)),
+                        ])
+                        .child(cell("fixed-0"))
+                        .child(cell("fixed-1"))
+                        .child(cell("fixed-2")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "shrink".to_string())
+                        .w(px(150.))
+                        .grid()
+                        .grid_template_cols([
+                            GridTrack::minmax(TrackSize::Length(px(0.).into()), TrackSize::Fr(1.)),
+                            GridTrack::length(px(100.)),
+                        ])
+                        .child(cell("shrink-0").child(div().w(px(200.)).h(px(10.))))
+                        .child(cell("shrink-1")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "fill".to_string())
+                        .w(px(250.))
+                        .grid()
+                        .grid_template_cols([GridTrack::auto_fill([TrackSizing::length(px(80.))])])
+                        .grid_template_rows([GridTrack::length(px(10.))])
+                        .child(cell("fill-0"))
+                        .child(cell("fill-1"))
+                        .child(cell("fill-2"))
+                        .child(cell("fill-3")),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn grid_template_tracks_size_each_track_as_given(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| TrackGrids);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let mut bounds = |selector: &'static str| {
+            cx.update_window(window.into(), |_, window, _| {
+                window.rendered_frame.debug_bounds.get(selector).copied()
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("{selector} was not rendered"))
+        };
+        let mut at = |grid: &'static str, cell: &'static str| {
+            let grid = bounds(grid).origin;
+            let cell = bounds(cell);
+            (
+                cell.origin.x - grid.x,
+                cell.origin.y - grid.y,
+                cell.size.width,
+            )
+        };
+
+        // 100px, 1fr of the 150px left, 50px.
+        assert_eq!(at("fixed", "fixed-0"), (px(0.), px(0.), px(100.)));
+        assert_eq!(at("fixed", "fixed-1"), (px(100.), px(0.), px(150.)));
+        assert_eq!(at("fixed", "fixed-2"), (px(250.), px(0.), px(50.)));
+        // minmax(0, 1fr) gives up its content's width to fit the 150px.
+        assert_eq!(at("shrink", "shrink-0"), (px(0.), px(0.), px(50.)));
+        assert_eq!(at("shrink", "shrink-1"), (px(50.), px(0.), px(100.)));
+        // Three 80px tracks fit in 250px; the fourth cell starts the next row.
+        assert_eq!(at("fill", "fill-2"), (px(160.), px(0.), px(80.)));
+        assert_eq!(at("fill", "fill-3"), (px(0.), px(10.), px(80.)));
+    }
 }
