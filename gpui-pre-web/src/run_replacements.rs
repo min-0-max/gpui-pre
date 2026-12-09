@@ -10,6 +10,8 @@ pub(crate) struct Candidate {
     pub(crate) font_id: FontId,
     pub(crate) is_emoji: bool,
     pub(crate) color: bool,
+    /// The letter spacing of the run, which the shaped line adds after the grapheme.
+    pub(crate) letter_spacing: Pixels,
     pub(crate) glyphs: Option<GlyphSpan>,
 }
 
@@ -55,6 +57,7 @@ pub(crate) fn collect_candidates(
             font_id: run.font_id,
             is_emoji: fallback.is_emoji,
             color: fallback.emoji_presentation,
+            letter_spacing: run.letter_spacing,
             glyphs: None,
         });
     }
@@ -233,6 +236,7 @@ mod tests {
             &[FontRun {
                 len: text.len(),
                 font_id: FontId(7),
+                letter_spacing: Pixels::ZERO,
             }],
             &layout,
         );
@@ -270,10 +274,12 @@ mod tests {
             FontRun {
                 len: 3,
                 font_id: FontId(7),
+                letter_spacing: Pixels::ZERO,
             },
             FontRun {
                 len: 3,
                 font_id: FontId(7),
+                letter_spacing: Pixels::ZERO,
             },
         ];
         let candidates = collect_candidates(text, &font_runs, &layout);
@@ -306,6 +312,7 @@ mod tests {
             &[FontRun {
                 len: 6,
                 font_id: FontId(7),
+                letter_spacing: Pixels::ZERO,
             }],
             &layout,
         );
@@ -334,6 +341,7 @@ mod tests {
         let font_runs = [FontRun {
             len: "😀".len(),
             font_id: FontId(7),
+            letter_spacing: Pixels::ZERO,
         }];
         for (id, color) in [(0, false), (1, false), (0, true), (1, true)] {
             layout.runs[0].glyphs = vec![source_glyph(0, 0.0, id, color)];

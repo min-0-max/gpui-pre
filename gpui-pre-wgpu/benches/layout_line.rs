@@ -4,8 +4,7 @@ use gpui_wgpu::CosmicTextSystem;
 use std::borrow::Cow;
 
 const LILEX: &[u8] = include_bytes!("../../assets/fonts/lilex/Lilex-Regular.ttf");
-const IBM_PLEX: &[u8] =
-    include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const IBM_PLEX: &[u8] = include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 
 // ~4 000 chars of typical ASCII code text, as a single display line.
 //

@@ -228,7 +228,9 @@ impl WebTextSystem {
                         index: candidate.source.start,
                         is_emoji: candidate.color,
                     },
-                    width_delta: px(metrics.advance) - old_width,
+                    // The span runs to the next glyph, past the letter spacing that follows the
+                    // grapheme; the replacement keeps that spacing after its own advance.
+                    width_delta: px(metrics.advance) + candidate.letter_spacing - old_width,
                 })
             })();
             match replacement {
@@ -405,6 +407,7 @@ impl PlatformTextSystem for WebTextSystem {
                         .map(|run| FontRun {
                             len: run.len,
                             font_id: self.native_font_id(run.font_id),
+                            letter_spacing: run.letter_spacing,
                         })
                         .collect(),
                 )
