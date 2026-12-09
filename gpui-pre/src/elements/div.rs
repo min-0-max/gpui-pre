@@ -1954,6 +1954,9 @@ impl Div {
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
     child_layout_ids: SmallVec<[LayoutId; 2]>,
+    /// The indices of the children that are sticky, which prepaint and paint after the
+    /// others so they draw over them and take the pointer first, as CSS stacks them.
+    sticky_children: SmallVec<[usize; 1]>,
 }
 
 /// Interactivity state displayed an manipulated in the inspector.
@@ -2059,7 +2062,13 @@ impl Element for Div {
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (
+            layout_id,
+            DivFrameState {
+                child_layout_ids,
+                sticky_children: SmallVec::new(),
+            },
+        )
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -2083,6 +2092,15 @@ impl Element for Div {
         } else {
             0
         });
+
+        request_layout.sticky_children = request_layout
+            .child_layout_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| window.is_sticky_layout(**id))
+            .map(|(index, _)| index)
+            .collect();
+        let sticky_children = &request_layout.sticky_children;
 
         let mut child_min = point(Pixels::MAX, Pixels::MAX);
         let mut child_max = Point::default();
@@ -2144,6 +2162,7 @@ impl Element for Div {
                             ),
                         },
                         axes,
+                        content_size,
                     }
                 });
 
@@ -2152,14 +2171,32 @@ impl Element for Div {
                         window.with_element_offset(scroll_offset, |window| {
                             if let Some(order_fn) = &self.prepaint_order_fn {
                                 let order = order_fn(window, cx);
-                                for idx in order {
+                                for &idx in &order {
+                                    if sticky_children.contains(&idx) {
+                                        continue;
+                                    }
+                                    if let Some(child) = self.children.get_mut(idx) {
+                                        child.prepaint(window, cx);
+                                    }
+                                }
+                                for &idx in &order {
+                                    if !sticky_children.contains(&idx) {
+                                        continue;
+                                    }
                                     if let Some(child) = self.children.get_mut(idx) {
                                         child.prepaint(window, cx);
                                     }
                                 }
                             } else {
-                                for child in &mut self.children {
-                                    child.prepaint(window, cx);
+                                for (idx, child) in self.children.iter_mut().enumerate() {
+                                    if !sticky_children.contains(&idx) {
+                                        child.prepaint(window, cx);
+                                    }
+                                }
+                                for &idx in sticky_children {
+                                    if let Some(child) = self.children.get_mut(idx) {
+                                        child.prepaint(window, cx);
+                                    }
                                 }
                             }
                         })
@@ -2181,7 +2218,7 @@ impl Element for Div {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Option<Hitbox>,
         window: &mut Window,
         cx: &mut App,
@@ -2205,8 +2242,16 @@ impl Element for Div {
                         return;
                     }
 
-                    for child in &mut self.children {
-                        child.paint(window, cx);
+                    let sticky_children = &request_layout.sticky_children;
+                    for (idx, child) in self.children.iter_mut().enumerate() {
+                        if !sticky_children.contains(&idx) {
+                            child.paint(window, cx);
+                        }
+                    }
+                    for &idx in sticky_children {
+                        if let Some(child) = self.children.get_mut(idx) {
+                            child.paint(window, cx);
+                        }
                     }
                 },
             )

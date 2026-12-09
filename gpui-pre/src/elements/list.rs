@@ -1583,23 +1583,36 @@ impl Element for List {
             state.measuring_behavior.reset();
         }
 
+        // The list is the view sticky elements in its items stick in: its padding box.
+        let border = style.border_widths.to_pixels(window.rem_size());
+        let sticky_view = crate::window::StickyView {
+            bounds: Bounds::from_corners(
+                bounds.origin + point(border.left, border.top),
+                bounds.bottom_right() - point(border.right, border.bottom),
+            ),
+            axes: point(false, true),
+            content_size: bounds.size,
+        };
+
         let mut autoscroll = true;
-        let layout = loop {
-            match state.prepaint_items(
-                bounds,
-                padding,
-                autoscroll,
-                &mut self.render_item,
-                window,
-                cx,
-            ) {
-                Ok(layout) => break layout,
-                Err(autoscroll_request) => {
-                    state.set_scroll_anchor(Some(autoscroll_request));
-                    autoscroll = false;
+        let layout = window.with_sticky_view(Some(sticky_view), |window| {
+            loop {
+                match state.prepaint_items(
+                    bounds,
+                    padding,
+                    autoscroll,
+                    &mut self.render_item,
+                    window,
+                    cx,
+                ) {
+                    Ok(layout) => break layout,
+                    Err(autoscroll_request) => {
+                        state.set_scroll_anchor(Some(autoscroll_request));
+                        autoscroll = false;
+                    }
                 }
             }
-        };
+        });
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);

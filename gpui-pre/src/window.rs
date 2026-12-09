@@ -4656,6 +4656,13 @@ impl Window {
     /// CSS's `position: sticky` says: held inside the nearest view scrolling on each axis
     /// (or the window), its insets in from that view's edges, and no further than its
     /// parent's content box. Zero for any other element.
+    /// Whether the layout node is [`crate::Position::Sticky`].
+    pub(crate) fn is_sticky_layout(&self, layout_id: LayoutId) -> bool {
+        self.layout_engine
+            .as_ref()
+            .is_some_and(|engine| engine.is_sticky(layout_id))
+    }
+
     pub(crate) fn sticky_shift(&mut self, layout_id: LayoutId) -> Point<Pixels> {
         let scale_factor = self.scale_factor();
         let Some(sticky) = self
@@ -4671,7 +4678,7 @@ impl Window {
             origin: sticky.bounds.origin + offset,
             size: sticky.bounds.size,
         };
-        let containing = Bounds {
+        let mut containing = Bounds {
             origin: sticky.containing.origin + offset,
             size: sticky.containing.size,
         };
@@ -4679,18 +4686,22 @@ impl Window {
             origin: Point::default(),
             size: self.viewport_size,
         };
-        let view_x = self
-            .sticky_views
-            .iter()
-            .rev()
-            .find(|view| view.axes.x)
-            .map_or(viewport, |view| view.bounds);
-        let view_y = self
-            .sticky_views
-            .iter()
-            .rev()
-            .find(|view| view.axes.y)
-            .map_or(viewport, |view| view.bounds);
+        let inner_x = self.sticky_views.iter().rev().find(|view| view.axes.x);
+        let inner_y = self.sticky_views.iter().rev().find(|view| view.axes.y);
+        let view_x = inner_x.map_or(viewport, |view| view.bounds);
+        let view_y = inner_y.map_or(viewport, |view| view.bounds);
+        // Where the parent itself scrolls, the containing block is all it scrolls: its
+        // content box, moved by the scroll, as long as its content runs.
+        if sticky.parent_scrolls.x
+            && let Some(view) = inner_x
+        {
+            containing.size.width = containing.size.width.max(view.content_size.width);
+        }
+        if sticky.parent_scrolls.y
+            && let Some(view) = inner_y
+        {
+            containing.size.height = containing.size.height.max(view.content_size.height);
+        }
         let rem_size = sticky.rem_size;
         let resolve = |inset: crate::Length, base: Pixels| match inset {
             crate::Length::Definite(length) => {
@@ -4698,17 +4709,8 @@ impl Window {
             }
             crate::Length::Auto => None,
         };
-        let unbounded = (px(f32::NEG_INFINITY), px(f32::INFINITY));
-        let (start_y, end_y) = if sticky.parent_scrolls.y {
-            unbounded
-        } else {
-            (containing.top(), containing.bottom())
-        };
-        let (start_x, end_x) = if sticky.parent_scrolls.x {
-            unbounded
-        } else {
-            (containing.left(), containing.right())
-        };
+        let (start_y, end_y) = (containing.top(), containing.bottom());
+        let (start_x, end_x) = (containing.left(), containing.right());
         let y = stick(
             (element.top(), element.bottom()),
             (sticky.margin.top, sticky.margin.bottom),
@@ -11455,6 +11457,9 @@ mod inspector_tests {
 pub(crate) struct StickyView {
     pub bounds: Bounds<Pixels>,
     pub axes: Point<bool>,
+    /// The size of what scrolls in the view, its children's extent, which bounds a
+    /// sticky child of the view itself.
+    pub content_size: Size<Pixels>,
 }
 
 /// How far a box spanning `span` along an axis, with `margins`, moves to stay after `from`

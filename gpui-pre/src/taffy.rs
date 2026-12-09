@@ -380,6 +380,14 @@ impl TaffyLayoutEngine {
         id
     }
 
+    /// Whether the node is [`crate::Position::Sticky`].
+    pub(crate) fn is_sticky(&self, id: LayoutId) -> bool {
+        self.cache
+            .nodes
+            .get(node_key(id.0))
+            .is_some_and(|node| node.style.position == crate::Position::Sticky)
+    }
+
     /// What `Window::sticky_shift` needs of a node: `None` unless the node is
     /// [`crate::Position::Sticky`] and has a parent. Lengths are logical pixels in the
     /// layout's space, before the element offset.
