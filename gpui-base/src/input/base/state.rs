@@ -5826,6 +5826,22 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_disabled_input_dims_unless_its_caller_switches_the_dim_off(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (state, cx) = cx.add_window_view(|window, cx| crate::input::InputState::new(window, cx));
+        state.update(cx, |state, cx| {
+            assert!(!state.dims_disabled(), "an enabled input draws no dim");
+            state.set_disabled(true, cx);
+            assert!(state.dims_disabled(), "a disabled input dims by default");
+            state.set_disabled_dim(false, cx);
+            assert!(!state.dims_disabled(), "a caller whose box dims switches the dim off");
+            assert!(state.is_disabled(), "the switch keeps the input disabled");
+            state.set_disabled_dim(true, cx);
+            assert!(state.dims_disabled(), "the switch turns the dim back on");
+        });
+    }
+
+    #[gpui::test]
     fn accessibility_actions_recheck_live_editability(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let (state, cx) = cx.add_window_view(|window, cx| {
