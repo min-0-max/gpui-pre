@@ -97,6 +97,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 color: Hsla::default(),
                 background_color: None,
                 strikethrough: None,
+                letter_spacing: style.letter_spacing,
                 underline: None,
             }],
             None,

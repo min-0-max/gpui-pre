@@ -98,6 +98,7 @@ pub(super) fn line_number_digits_width(
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+                letter_spacing: Pixels::ZERO,
             }],
             None,
         )
@@ -289,6 +290,7 @@ pub(super) struct LongestLineKey {
     len: usize,
     font: gpui::Font,
     text_size: Pixels,
+    letter_spacing: Pixels,
     wrap_width: Option<Pixels>,
     tab_size: usize,
 }
@@ -2020,6 +2022,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+                letter_spacing: style.letter_spacing,
             }],
             None,
         );
@@ -2035,6 +2038,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+                letter_spacing: style.letter_spacing,
             }],
             None,
         );
@@ -2092,6 +2096,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+                letter_spacing: text_style.letter_spacing,
             };
             Some(
                 window
@@ -2115,6 +2120,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     background_color: None,
                     underline: None,
                     strikethrough: None,
+                    letter_spacing: text_style.letter_spacing,
                 };
                 // Use space for empty lines so they take up height
                 let shaped_text = if text.is_empty() { " ".into() } else { text };
@@ -3976,6 +3982,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             background_color: None,
             underline: None,
             strikethrough: None,
+            letter_spacing: style.letter_spacing,
         };
         let marked_run = TextRun {
             len: 0,
@@ -3988,6 +3995,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 wavy: false,
             }),
             strikethrough: None,
+            letter_spacing: style.letter_spacing,
         };
 
         let ime_marked_range = ime_marked_display_range(
@@ -4085,6 +4093,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 len: longest_line.len(),
                 font: style.font(),
                 text_size,
+                letter_spacing: style.letter_spacing,
                 wrap_width,
                 tab_size: state.mode.tab_size().tab_size,
             };
@@ -4108,6 +4117,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                             background_color: None,
                             underline: None,
                             strikethrough: None,
+                            letter_spacing: style.letter_spacing,
                         }],
                         wrap_width,
                     );
@@ -9619,6 +9629,7 @@ mod tests {
             background_color: None,
             underline: None,
             strikethrough: None,
+            letter_spacing: Pixels::ZERO,
         };
 
         // use hello this-is-test
@@ -9677,6 +9688,7 @@ mod tests {
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+                letter_spacing: Pixels::ZERO,
             })
             .collect();
         let total: usize = lens.iter().sum();
@@ -9796,6 +9808,7 @@ mod tests {
             background_color: None,
             underline: None,
             strikethrough: None,
+            letter_spacing: Pixels::ZERO,
         };
 
         let runs = vec![
@@ -9834,6 +9847,7 @@ mod tests {
             background_color: None,
             underline: None,
             strikethrough: None,
+            letter_spacing: Pixels::ZERO,
         };
         let runs = |lens: &[usize]| {
             lens.iter()
@@ -9913,6 +9927,7 @@ mod tests {
             background_color: None,
             underline: None,
             strikethrough: None,
+            letter_spacing: Pixels::ZERO,
         };
 
         let runs = vec![

@@ -849,6 +849,7 @@ impl TextWrapper {
                     background_color: None,
                     underline: None,
                     strikethrough: None,
+                    letter_spacing: gpui::Pixels::ZERO,
                 }],
                 None,
             )
@@ -867,6 +868,7 @@ impl TextWrapper {
                         background_color: None,
                         underline: None,
                         strikethrough: None,
+                        letter_spacing: gpui::Pixels::ZERO,
                     });
                 }
             };
@@ -1921,6 +1923,7 @@ mod tests {
                     background_color: None,
                     underline: None,
                     strikethrough: None,
+                    letter_spacing: gpui::Pixels::ZERO,
                 }],
                 None,
             )

@@ -26,7 +26,8 @@ fn label_run(
     font_weight: FontWeight,
     window: &Window,
 ) -> TextRun {
-    let mut font = window.text_style().font();
+    let text_style = window.text_style();
+    let mut font = text_style.font();
     font.weight = font_weight;
     TextRun {
         len: text.len(),
@@ -35,6 +36,7 @@ fn label_run(
         background_color: None,
         underline: None,
         strikethrough: None,
+        letter_spacing: text_style.letter_spacing,
     }
 }
 
