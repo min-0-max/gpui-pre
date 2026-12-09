@@ -6181,4 +6181,72 @@ mod tests {
         // The list starts at 100; row 0 spans 80..120 and row 1 120..160.
         assert_eq!(*tops.borrow(), [px(100.), px(120.)]);
     }
+
+    struct StickyTabOrder {
+        handles: [FocusHandle; 3],
+    }
+
+    impl Render for StickyTabOrder {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let [before, header, after] = &self.handles;
+            div().size_full().child(
+                div()
+                    .id("view")
+                    .w(px(100.))
+                    .h(px(50.))
+                    .overflow_y_scroll()
+                    .child(div().id("before").track_focus(before).w_full().h(px(10.)))
+                    .child(
+                        div()
+                            .id("header")
+                            .track_focus(header)
+                            .w_full()
+                            .h(px(10.))
+                            .sticky()
+                            .top_0(),
+                    )
+                    .child(div().id("after").track_focus(after).w_full().h(px(100.))),
+            )
+        }
+    }
+
+    /// A sticky element draws last, but Tab still reaches it in its place among its
+    /// siblings, as CSS's document order says.
+    #[test]
+    fn sticky_element_keeps_its_place_in_the_tab_order() {
+        let mut cx = TestAppContext::single();
+        let handles = cx.update(|cx| {
+            [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ]
+        });
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let handles = handles.clone();
+                move |_, _| StickyTabOrder { handles }
+            })
+            .into();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let order = cx
+            .update_window(window, |_, window, cx| {
+                let mut order = Vec::new();
+                for _ in 0..3 {
+                    window.focus_next(cx);
+                    order.push(window.focused(cx).map(|handle| handle.id));
+                }
+                order
+            })
+            .unwrap();
+        assert_eq!(
+            order,
+            handles
+                .iter()
+                .map(|handle| Some(handle.id))
+                .collect::<Vec<_>>()
+        );
+    }
 }
