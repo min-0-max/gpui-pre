@@ -23,9 +23,14 @@ pub(super) struct WrapMap {
 }
 
 impl WrapMap {
-    pub(super) fn new(font: Font, font_size: Pixels, wrap_width: Option<Pixels>) -> Self {
+    pub(super) fn new(
+        font: Font,
+        font_size: Pixels,
+        wrap_width: Option<Pixels>,
+        letter_spacing: Pixels,
+    ) -> Self {
         Self {
-            wrapper: TextWrapper::new(font, font_size, wrap_width),
+            wrapper: TextWrapper::new(font, font_size, wrap_width, letter_spacing),
         }
     }
 
@@ -150,8 +155,14 @@ impl WrapMap {
     }
 
     /// Set font parameters
-    pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
-        self.wrapper.set_font(font, font_size, cx);
+    pub(super) fn set_font(
+        &mut self,
+        font: Font,
+        font_size: Pixels,
+        letter_spacing: Pixels,
+        cx: &mut App,
+    ) {
+        self.wrapper.set_font(font, font_size, letter_spacing, cx);
     }
 
     /// Ensure text is prepared (initializes wrapper if needed)

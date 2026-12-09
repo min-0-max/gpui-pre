@@ -101,7 +101,8 @@ fn cached_resize_matches_cold_unicode_wrapping_at_fractional_thresholds() {
         "    alphabet 中文😀 e\u{301} family 👨‍👩‍👧‍👦 finish\n\tfi ffi office\nمرحبا بالعالم\n\r\nend",
     );
     for indent in [WrappingIndent::None, WrappingIndent::Same] {
-        let mut cached = TextWrapper::new(font("test"), px(14.), Some(px(160.)));
+        let mut cached =
+            TextWrapper::new(font("test"), px(14.), Some(px(160.)), gpui::Pixels::ZERO);
         cached.wrapping_indent = indent;
         resize(&mut cached, &text, px(160.), false);
         let mut reused = 0;
@@ -114,7 +115,8 @@ fn cached_resize_matches_cold_unicode_wrapping_at_fractional_thresholds() {
             ] {
                 let wrapped = resize(&mut cached, &text, px(width), true);
                 reused += text.lines_len().saturating_sub(wrapped);
-                let mut cold = TextWrapper::new(font("test"), px(14.), Some(px(width)));
+                let mut cold =
+                    TextWrapper::new(font("test"), px(14.), Some(px(width)), gpui::Pixels::ZERO);
                 cold.wrapping_indent = indent;
                 cold._update(&text, &(0..text.len()), &text, &mut |line, width, _| {
                     measured_wrap_boundaries(line, width, indent, measure)
@@ -137,7 +139,8 @@ fn resize_reuses_measured_lines_and_invalidates_edits_fonts_indent_and_tokens(
 ) {
     cx.update(|cx| {
         let text = Rope::from("short\n    a longer line containing 中文 and fi\nlast\n");
-        let mut cached = TextWrapper::new(font("Arial"), px(14.), Some(px(1000.)));
+        let mut cached =
+            TextWrapper::new(font("Arial"), px(14.), Some(px(1000.)), gpui::Pixels::ZERO);
         cached.update(&text, &(0..0), &text, cx);
         MEASURED_LINES.with(|count| count.set(0));
         for width in (800..1000).rev() {
@@ -162,7 +165,7 @@ fn resize_reuses_measured_lines_and_invalidates_edits_fonts_indent_and_tokens(
         );
         cached.set_wrap_width(Some(px(82.5)), cx);
         assert_cold(&cached, cx);
-        cached.set_font(font("Arial"), px(22.), cx);
+        cached.set_font(font("Arial"), px(22.), gpui::Pixels::ZERO, cx);
         assert_cold(&cached, cx);
         cached.set_wrapping_indent(WrappingIndent::None, cx);
         assert_cold(&cached, cx);
@@ -187,7 +190,8 @@ fn a_width_change_rewraps_only_the_lines_it_breaks_differently(cx: &mut TestAppC
             .collect::<Vec<_>>()
             .join("\n");
         let text = Rope::from(source);
-        let mut cached = TextWrapper::new(font("Arial"), px(14.), Some(px(1000.)));
+        let mut cached =
+            TextWrapper::new(font("Arial"), px(14.), Some(px(1000.)), gpui::Pixels::ZERO);
         cached.update(&text, &(0..0), &text, cx);
         for width in [300., 120., 119.5, 400., 90., 250.] {
             assert!(
@@ -205,7 +209,12 @@ fn a_width_change_rewraps_only_the_lines_it_breaks_differently(cx: &mut TestAppC
 
 /// A fresh wrapper with the same source and rendering inputs is the uncached layout oracle.
 fn assert_cold(cached: &TextWrapper, cx: &mut App) {
-    let mut cold = TextWrapper::new(cached.font.clone(), cached.font_size, cached.wrap_width);
+    let mut cold = TextWrapper::new(
+        cached.font.clone(),
+        cached.font_size,
+        cached.wrap_width,
+        gpui::Pixels::ZERO,
+    );
     cold.wrapping_indent = cached.wrapping_indent;
     cold.tab_size = cached.tab_size;
     cold.inline_metrics = cached.inline_metrics.clone();
@@ -237,7 +246,7 @@ fn native_cached_resize_matches_original_word_and_grapheme_breaks() {
                         "    مرحبا بالعالم العربية السلام عليكم",
                     ] {
                         let source = Rope::from(text);
-                        let mut cached = TextWrapper::new(font.clone(), font_size, Some(px(500.)));
+                        let mut cached = TextWrapper::new(font.clone(), font_size, Some(px(500.)), gpui::Pixels::ZERO);
                         cached.wrapping_indent = indent;
                         cached.update(&source, &(0..0), &source, cx);
                         // Reuse the same warm wrapper across tab-size changes as well as widths.
@@ -256,7 +265,7 @@ fn native_cached_resize_matches_original_word_and_grapheme_breaks() {
                             for width in widths {
                                 cached.set_wrap_width(Some(px(width)), cx);
                                 let mut original =
-                                    TextWrapper::new(font.clone(), font_size, Some(px(width)));
+                                    TextWrapper::new(font.clone(), font_size, Some(px(width)), gpui::Pixels::ZERO);
                                 original.wrapping_indent = indent;
                                 original._update(&source, &(0..0), &source, &mut |line, width, _| {
                                     measured_wrap_boundaries(line, width, indent, measure)
@@ -318,7 +327,7 @@ fn native_tab_size_changes_invalidate_warm_wrap_caches() {
         let system = gpui::WindowTextSystem::new(cx.text_system().clone());
         let width = native_width(&system, &font, font_size, 4, "abcdef") + px(0.5);
         let source = Rope::from("ab\tc\tde\n\txy\tz");
-        let mut cached = TextWrapper::new(font, font_size, Some(width));
+        let mut cached = TextWrapper::new(font, font_size, Some(width), gpui::Pixels::ZERO);
         cached.set_tab_size(2, cx);
         cached.update(&source, &(0..0), &source, cx);
         let narrow_stops = rows(&cached);
@@ -453,7 +462,8 @@ fn table_resize_matches_cold_wrapping_at_fractional_thresholds() {
     );
     let table = |text: &str| widths.width(text.len()).unwrap();
     for indent in [WrappingIndent::None, WrappingIndent::Same] {
-        let mut cached = TextWrapper::new(font("test"), px(14.), Some(px(160.)));
+        let mut cached =
+            TextWrapper::new(font("test"), px(14.), Some(px(160.)), gpui::Pixels::ZERO);
         cached.wrapping_indent = indent;
         let mut scratch = WrapScratch::default();
         let mut resize = |wrapper: &mut TextWrapper, width: Pixels, reuse: bool| {
@@ -476,7 +486,8 @@ fn table_resize_matches_cold_wrapping_at_fractional_thresholds() {
                 (value as f32 / 4.).next_down(),
             ] {
                 resize(&mut cached, px(width), true);
-                let mut cold = TextWrapper::new(font("test"), px(14.), Some(px(width)));
+                let mut cold =
+                    TextWrapper::new(font("test"), px(14.), Some(px(width)), gpui::Pixels::ZERO);
                 cold.wrapping_indent = indent;
                 cold._update(&text, &(0..text.len()), &text, &mut |line, width, _| {
                     measured_wrap_boundaries(line, width, indent, monospace_measure)
@@ -666,7 +677,8 @@ fn fast_resize_matches_cold_wrapping_at_fractional_thresholds() {
             .join("\n"),
     );
     for indent in [WrappingIndent::None, WrappingIndent::Same] {
-        let mut cached = TextWrapper::new(font("test"), px(14.), Some(px(160.)));
+        let mut cached =
+            TextWrapper::new(font("test"), px(14.), Some(px(160.)), gpui::Pixels::ZERO);
         cached.wrapping_indent = indent;
         let mut chars = CharWidths::default();
         let mut scratch = WrapScratch::default();
@@ -702,7 +714,8 @@ fn fast_resize_matches_cold_wrapping_at_fractional_thresholds() {
                 (value as f32 / 4.).next_down(),
             ] {
                 resize(&mut cached, px(width), true);
-                let mut cold = TextWrapper::new(font("test"), px(14.), Some(px(width)));
+                let mut cold =
+                    TextWrapper::new(font("test"), px(14.), Some(px(width)), gpui::Pixels::ZERO);
                 cold.wrapping_indent = indent;
                 cold._update(&text, &(0..text.len()), &text, &mut |line, width, _| {
                     measured_wrap_boundaries(line, width, indent, exact_measure)
@@ -729,7 +742,7 @@ fn a_second_pass_at_another_width_makes_no_shaping_call() {
             .join("\n"),
     );
     let indent = WrappingIndent::Same;
-    let mut wrapper = TextWrapper::new(font("test"), px(14.), Some(px(160.)));
+    let mut wrapper = TextWrapper::new(font("test"), px(14.), Some(px(160.)), gpui::Pixels::ZERO);
     wrapper.wrapping_indent = indent;
     let mut chars = CharWidths::default();
     let mut scratch = WrapScratch::default();
@@ -779,7 +792,8 @@ fn production_wrapper_with_and_without_the_summed_width_path_agree(cx: &mut Test
         .join("\n");
         let text = Rope::from(source);
         let mut build = |fast: bool| {
-            let mut wrapper = TextWrapper::new(font("Menlo"), px(14.), Some(px(400.)));
+            let mut wrapper =
+                TextWrapper::new(font("Menlo"), px(14.), Some(px(400.)), gpui::Pixels::ZERO);
             wrapper.set_fast_non_ascii(fast);
             wrapper.update(&text, &(0..0), &text, cx);
             wrapper
@@ -820,8 +834,12 @@ fn summed_and_shaped_paths_agree_on_tabs_after_text_that_ends_on_a_stop(cx: &mut
         for font_size in [12., 13., 14., 15., 16.] {
             for tab_size in [2, 3, 4, 8] {
                 let mut build = |fast: bool| {
-                    let mut wrapper =
-                        TextWrapper::new(font("Menlo"), px(font_size), Some(px(400.)));
+                    let mut wrapper = TextWrapper::new(
+                        font("Menlo"),
+                        px(font_size),
+                        Some(px(400.)),
+                        gpui::Pixels::ZERO,
+                    );
                     wrapper.tab_size = tab_size;
                     wrapper.set_fast_non_ascii(fast);
                     wrapper.update(&text, &(0..0), &text, cx);

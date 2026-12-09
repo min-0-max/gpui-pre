@@ -49,9 +49,14 @@ pub struct DisplayMap {
 }
 
 impl DisplayMap {
-    pub fn new(font: Font, font_size: Pixels, wrap_width: Option<Pixels>) -> Self {
+    pub fn new(
+        font: Font,
+        font_size: Pixels,
+        wrap_width: Option<Pixels>,
+        letter_spacing: Pixels,
+    ) -> Self {
         Self {
-            wrap_map: WrapMap::new(font, font_size, wrap_width),
+            wrap_map: WrapMap::new(font, font_size, wrap_width, letter_spacing),
             fold_map: FoldMap::new(),
             spacer_map: SpacerMap::default(),
             spacers: Vec::new(),
@@ -458,9 +463,20 @@ impl DisplayMap {
         self.wrap_map.wrapper().font()
     }
 
+    /// The letter spacing the wrap is measured with.
+    pub(crate) fn letter_spacing(&self) -> Pixels {
+        self.wrap_map.wrapper().letter_spacing()
+    }
+
     /// Set font parameters
-    pub fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
-        self.wrap_map.set_font(font, font_size, cx);
+    pub fn set_font(
+        &mut self,
+        font: Font,
+        font_size: Pixels,
+        letter_spacing: Pixels,
+        cx: &mut App,
+    ) {
+        self.wrap_map.set_font(font, font_size, letter_spacing, cx);
         self.rebuild_fold_projection();
     }
 

@@ -527,6 +527,8 @@ pub(crate) struct TextWrapper {
     text: Rope,
     font: Font,
     font_size: Pixels,
+    /// The space after every grapheme, as the drawn runs have it, so wrap widths match the drawing.
+    letter_spacing: Pixels,
     /// If is none, it means the text is not wrapped
     wrap_width: Option<Pixels>,
     wrapping_indent: WrappingIndent,
@@ -554,11 +556,17 @@ pub(crate) struct TextWrapper {
 
 #[allow(unused)]
 impl TextWrapper {
-    pub(crate) fn new(font: Font, font_size: Pixels, wrap_width: Option<Pixels>) -> Self {
+    pub(crate) fn new(
+        font: Font,
+        font_size: Pixels,
+        wrap_width: Option<Pixels>,
+        letter_spacing: Pixels,
+    ) -> Self {
         Self {
             text: Rope::new(),
             font,
             font_size,
+            letter_spacing,
             wrap_width,
             wrapping_indent: WrappingIndent::default(),
             tab_size: TabSize::default().tab_size,
@@ -666,6 +674,11 @@ impl TextWrapper {
         (&self.font, self.font_size)
     }
 
+    /// The letter spacing wrap widths are measured with.
+    pub(crate) fn letter_spacing(&self) -> Pixels {
+        self.letter_spacing
+    }
+
     /// Wrap the next whole-text update at `wrap_width`, leaving the current rows as they are.
     /// Ignored when the text is not wrapped.
     pub(crate) fn prepare_wrap_width(&mut self, wrap_width: Pixels) {
@@ -759,13 +772,23 @@ impl TextWrapper {
         self.fast_non_ascii = enabled;
     }
 
-    pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
-        if self.font.eq(&font) && self.font_size == font_size {
+    pub(crate) fn set_font(
+        &mut self,
+        font: Font,
+        font_size: Pixels,
+        letter_spacing: Pixels,
+        cx: &mut App,
+    ) {
+        if self.font.eq(&font)
+            && self.font_size == font_size
+            && self.letter_spacing == letter_spacing
+        {
             return;
         }
 
         self.font = font;
         self.font_size = font_size;
+        self.letter_spacing = letter_spacing;
         self.monospace = None;
         self.char_widths.clear();
         self.update_all(&self.text.clone(), cx);
@@ -824,9 +847,11 @@ impl TextWrapper {
         cx: &mut App,
     ) {
         debug_assert!(reuse != Reuse::Widths || edits.len() == 1);
-        let mut line_wrapper = cx
-            .text_system()
-            .line_wrapper(self.font.clone(), self.font_size);
+        let mut line_wrapper = cx.text_system().spaced_line_wrapper(
+            self.font.clone(),
+            self.font_size,
+            self.letter_spacing,
+        );
         let metrics = self.inline_metrics.clone();
         let spans = self.font_spans.clone();
         let measurements = self.width_measurements.clone();
@@ -836,6 +861,7 @@ impl TextWrapper {
         let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
         let font = self.font.clone();
         let font_size = self.font_size;
+        let letter_spacing = self.letter_spacing;
         let wrapping_indent = self.wrapping_indent;
         let tab_stop = tab_stop_width(&text_system, &font, font_size, self.tab_size);
         let layout = |text: &str| {
@@ -849,7 +875,7 @@ impl TextWrapper {
                     background_color: None,
                     underline: None,
                     strikethrough: None,
-                    letter_spacing: gpui::Pixels::ZERO,
+                    letter_spacing,
                 }],
                 None,
             )
@@ -868,7 +894,7 @@ impl TextWrapper {
                         background_color: None,
                         underline: None,
                         strikethrough: None,
-                        letter_spacing: gpui::Pixels::ZERO,
+                        letter_spacing,
                     });
                 }
             };
@@ -900,6 +926,7 @@ impl TextWrapper {
                 self.monospace = Some(MonospaceWidths::cached(
                     &font,
                     font_size,
+                    letter_spacing,
                     glyph_starts,
                     shaped,
                     cx,
@@ -1953,7 +1980,8 @@ mod tests {
             let prefix = "abcd的";
             let width = shaped_width(prefix, &font, font_size, cx);
             assert!(shaped_width("abcd的s", &font, font_size, cx) > width);
-            let mut wrapper = TextWrapper::new(font.clone(), font_size, Some(width));
+            let mut wrapper =
+                TextWrapper::new(font.clone(), font_size, Some(width), gpui::Pixels::ZERO);
             let mut previous = Rope::new();
 
             for value in ["abcd的", "abcd的s", "abcd的ss", "abcd的s", "abcd的"] {
@@ -1997,7 +2025,8 @@ mod tests {
                 ));
                 assert!(shaped_width(value, &font, font_size, cx) > width);
                 let text = Rope::from(value);
-                let mut wrapper = TextWrapper::new(font.clone(), font_size, Some(width));
+                let mut wrapper =
+                    TextWrapper::new(font.clone(), font_size, Some(width), gpui::Pixels::ZERO);
                 wrapper.update(&text, &(0..0), &text, cx);
                 assert_eq!(
                     wrapper.line(0).unwrap().wrapped_lines.as_slice(),
@@ -2018,7 +2047,12 @@ mod tests {
                 .map(|c| if c.is_ascii() { 1. } else { 2. })
                 .sum())
         };
-        let mut wrapper = TextWrapper::new(gpui::font("Arial"), px(14.), Some(px(6.)));
+        let mut wrapper = TextWrapper::new(
+            gpui::font("Arial"),
+            px(14.),
+            Some(px(6.)),
+            gpui::Pixels::ZERO,
+        );
         let mut previous = Rope::new();
         for value in ["abcd的", "abcd的s", "abcd的ss", "abcd的s", "abcd的"] {
             let text = Rope::from(value);
@@ -2104,7 +2138,7 @@ mod tests {
             fallbacks: None,
         };
 
-        let mut wrapper = TextWrapper::new(font, px(14.), None);
+        let mut wrapper = TextWrapper::new(font, px(14.), None, gpui::Pixels::ZERO);
         let mut text = Rope::from(
             "Hello, 世界!\r\nThis is second line.\nThis is third line.\n这里是第 4 行。",
         );
@@ -2309,7 +2343,8 @@ mod tests {
             weight: Some(FontWeight::BOLD),
             style: None,
         };
-        let mut wrapper = TextWrapper::new(test_font(), px(14.), Some(px(100.)));
+        let mut wrapper =
+            TextWrapper::new(test_font(), px(14.), Some(px(100.)), gpui::Pixels::ZERO);
         wrapper.font_spans = Rc::from([bold(2..6), bold(10..12)]);
         // Typing at a span's edge leaves it as it is; typing inside widens it.
         wrapper.adjust_font_spans(&(2..2), 3);
@@ -2323,7 +2358,7 @@ mod tests {
     /// The longest-row summary stays exact when the previously-longest line is shrunk.
     #[test]
     fn test_longest_row_after_shrink() {
-        let mut wrapper = TextWrapper::new(test_font(), px(14.), None);
+        let mut wrapper = TextWrapper::new(test_font(), px(14.), None, gpui::Pixels::ZERO);
         let mut text = Rope::from("aa\nthis is the longest line\nbb");
         wrapper._update(&text, &(0..text.len()), &text, &mut |_, _, _| vec![]);
         assert_eq!(wrapper.longest_row(), 1);
@@ -2342,7 +2377,7 @@ mod tests {
     /// Editing the last line and deleting everything must keep the tree consistent.
     #[test]
     fn test_edit_last_line_and_full_delete() {
-        let mut wrapper = TextWrapper::new(test_font(), px(14.), None);
+        let mut wrapper = TextWrapper::new(test_font(), px(14.), None, gpui::Pixels::ZERO);
         let mut text = Rope::from("one\ntwo\nthree");
         wrapper._update(&text, &(0..text.len()), &text, &mut |_, _, _| vec![]);
         assert_eq!(wrapper.lines_count(), 3);
@@ -2367,7 +2402,7 @@ mod tests {
 
     #[test]
     fn test_wrap_row_buffer_line_boundaries() {
-        let mut wrapper = TextWrapper::new(test_font(), px(14.), None);
+        let mut wrapper = TextWrapper::new(test_font(), px(14.), None, gpui::Pixels::ZERO);
         wrapper.text = Rope::from("aa\nbbbb\nc");
         wrapper.lines = SumTree::from_iter(
             vec![
@@ -2415,7 +2450,7 @@ mod tests {
 
     #[test]
     fn test_wrap_row_queries_after_incremental_splice() {
-        let mut wrapper = TextWrapper::new(test_font(), px(14.), Some(px(10.)));
+        let mut wrapper = TextWrapper::new(test_font(), px(14.), Some(px(10.)), gpui::Pixels::ZERO);
         let mut text = Rope::from("aa\nbbbb\nc");
         let mut fake_wrap_line = |line: &str, _wrap_width: Pixels, _: usize| {
             if line.len() > 2 {
@@ -2552,7 +2587,7 @@ mod tests {
 
     #[test]
     fn a_wrap_boundary_offset_resolves_to_the_row_the_caret_is_drawn_on() {
-        let mut wrapper = TextWrapper::new(test_font(), px(14.), None);
+        let mut wrapper = TextWrapper::new(test_font(), px(14.), None, gpui::Pixels::ZERO);
         wrapper.text = Rope::from("first line\nthis one wraps");
         wrapper.lines = SumTree::from_iter(
             vec![
@@ -2607,7 +2642,7 @@ mod tests {
             fallbacks: None,
         };
 
-        let mut wrapper = TextWrapper::new(font, px(14.), None);
+        let mut wrapper = TextWrapper::new(font, px(14.), None, gpui::Pixels::ZERO);
         wrapper.text = Rope::from(
             "Hello, 世界!\r\nThis is second line.\nThis is third line.\n这里是第 4 行。",
         );
@@ -2711,7 +2746,8 @@ mod tests {
 
     #[test]
     fn test_wrapping_indent_same_keeps_indent_reserved() {
-        let mut wrapper = TextWrapper::new(test_font(), px(14.0), Some(px(10.)));
+        let mut wrapper =
+            TextWrapper::new(test_font(), px(14.0), Some(px(10.)), gpui::Pixels::ZERO);
         wrapper.wrapping_indent = WrappingIndent::Same;
         let text = Rope::from("  abcdefghijklmnopqrstuv");
         let mut fake_wrap_line = |line: &str, _wrap_width: Pixels, _: usize| {
@@ -2743,7 +2779,8 @@ mod tests {
 
     #[test]
     fn test_wrapping_indent_none_continuation_lines_wrapped_at_full_width() {
-        let mut wrapper = TextWrapper::new(test_font(), px(14.0), Some(px(10.)));
+        let mut wrapper =
+            TextWrapper::new(test_font(), px(14.0), Some(px(10.)), gpui::Pixels::ZERO);
         wrapper.wrapping_indent = WrappingIndent::None;
         let text = Rope::from("  abcdefghijklmnopqrstuv");
         let mut fake_wrap_line = |line: &str, _wrap_width: Pixels, _: usize| {

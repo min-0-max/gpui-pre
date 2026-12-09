@@ -84,6 +84,7 @@ pub(super) fn line_number_digits_width(
     digits: usize,
     font: gpui::Font,
     font_size: Pixels,
+    letter_spacing: Pixels,
     window: &mut Window,
 ) -> Pixels {
     window
@@ -98,7 +99,7 @@ pub(super) fn line_number_digits_width(
                 background_color: None,
                 underline: None,
                 strikethrough: None,
-                letter_spacing: Pixels::ZERO,
+                letter_spacing,
             }],
             None,
         )
@@ -3773,8 +3774,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // Text stretched past an end is drawn that far from where it scrolled
         // to, inside the frame that clips it, and springs back over the next
         // frames. Scrolling and everything measured from it stay exact.
+        let letter_spacing = style.letter_spacing;
         let mut stretch = self.state.update(cx, |state, cx| {
-            state.display_map.set_font(font, text_size, cx);
+            state
+                .display_map
+                .set_font(font, text_size, letter_spacing, cx);
             let tab_size = state.mode.tab_size().tab_size;
             state.display_map.set_tab_size(tab_size, cx);
             state.sync_font_spans(cx);

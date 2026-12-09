@@ -847,6 +847,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         &mut self,
         font: gpui::Font,
         font_size: Pixels,
+        letter_spacing: Pixels,
         width: Pixels,
         cx: &mut Context<Self>,
     ) {
@@ -854,7 +855,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
         let wrap_width = (width - RIGHT_MARGIN).max(px(1.));
-        self.display_map.set_font(font, font_size, cx);
+        self.display_map
+            .set_font(font, font_size, letter_spacing, cx);
         self.display_map
             .set_tab_size(self.mode.tab_size().tab_size, cx);
         self.display_map
@@ -1029,7 +1031,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             focus_handle: focus_handle.clone(),
             selection_focus: None,
             text: "".into(),
-            display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
+            display_map: DisplayMap::new(
+                text_style.font(),
+                window.rem_size(),
+                None,
+                text_style.letter_spacing,
+            ),
             spacers_asked: None,
             search_session: super::SearchSession::default(),
             search_activation_revision: 0,
@@ -4918,8 +4925,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         let (font, font_size) = self.display_map.font();
         let font = font.clone();
-        let old_width = line_number_digits_width(old_digits, font.clone(), font_size, window);
-        let new_width = line_number_digits_width(new_digits, font, font_size, window);
+        let letter_spacing = self.display_map.letter_spacing();
+        let old_width =
+            line_number_digits_width(old_digits, font.clone(), font_size, letter_spacing, window);
+        let new_width =
+            line_number_digits_width(new_digits, font, font_size, letter_spacing, window);
         self.display_map
             .prepare_wrap_width(wrap_width - (new_width - old_width));
     }
@@ -10941,7 +10951,7 @@ mod tests {
                         .rows(12)
                         .default_value(value);
                     assert_eq!(state.display_map().wrap_row_count(), 0);
-                    state.prewrap(font, px(14.), px(120.), cx);
+                    state.prewrap(font, px(14.), gpui::Pixels::ZERO, px(120.), cx);
                     assert_eq!(state.display_map().wrap_row_count(), expected_rows);
                     assert_eq!(state.value(), value);
                     state
@@ -10963,7 +10973,7 @@ mod tests {
                         .rows(1)
                         .soft_wrap(soft_wrap)
                         .default_value(value);
-                    state.prewrap(font, px(14.), px(120.), cx);
+                    state.prewrap(font, px(14.), gpui::Pixels::ZERO, px(120.), cx);
                     let rows = state.display_map().wrap_row_count();
                     if soft_wrap {
                         assert!(rows > 2, "the first logical line must wrap");
@@ -10990,7 +11000,7 @@ mod tests {
                     let mut state = crate::input::EditorState::new(window, cx)
                         .soft_wrap(soft_wrap)
                         .default_value(text);
-                    state.prewrap(font, px(14.), px(120.), cx);
+                    state.prewrap(font, px(14.), gpui::Pixels::ZERO, px(120.), cx);
                     state
                 });
                 input = Some(editor);
@@ -11030,7 +11040,13 @@ mod tests {
                         },
                         cx,
                     );
-                    state.prewrap(font.clone(), font_size, space_width * 5. + RIGHT_MARGIN, cx);
+                    state.prewrap(
+                        font.clone(),
+                        font_size,
+                        gpui::Pixels::ZERO,
+                        space_width * 5. + RIGHT_MARGIN,
+                        cx,
+                    );
                     assert_eq!(state.display_map().wrap_row_count(), expected_rows);
                 }
                 state
@@ -11054,7 +11070,7 @@ mod tests {
                     let mut state = crate::input::EditorState::new(window, cx)
                         .wrapping_indent(indent)
                         .default_value(text);
-                    state.prewrap(font, px(14.), px(200.), cx);
+                    state.prewrap(font, px(14.), gpui::Pixels::ZERO, px(200.), cx);
                     state
                 }));
                 gpui::EmptyView
@@ -11096,7 +11112,7 @@ mod tests {
         assert!(laid_out >= 2, "laid out to {laid_out} rows");
         let font = cx.update(|window, _| window.text_style().font());
         input.update(&mut cx, |state, cx| {
-            state.prewrap(font, px(14.), px(60.), cx)
+            state.prewrap(font, px(14.), gpui::Pixels::ZERO, px(60.), cx)
         });
         assert_eq!(
             input.read_with(&cx, |state, _| state.display_map().wrap_row_count()),

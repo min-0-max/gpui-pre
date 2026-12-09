@@ -87,11 +87,16 @@ impl MonospaceWidths {
     pub(super) fn cached(
         font: &Font,
         font_size: Pixels,
+        letter_spacing: Pixels,
         glyph_starts: impl FnMut(&str) -> Vec<Pixels>,
         measure: impl FnMut(&str) -> Pixels,
         cx: &mut App,
     ) -> Option<Rc<Self>> {
-        let key = (font.clone(), f32::from(font_size).to_bits());
+        let key = (
+            font.clone(),
+            f32::from(font_size).to_bits(),
+            f32::from(letter_spacing).to_bits(),
+        );
         let cache = cx.default_global::<MonospaceCache>();
         cache
             .0
@@ -107,9 +112,9 @@ impl MonospaceWidths {
     }
 }
 
-/// Results of [`MonospaceWidths::detect`] by font and font size bits.
+/// Results of [`MonospaceWidths::detect`] by font, font size bits and letter spacing bits.
 #[derive(Default)]
-struct MonospaceCache(HashMap<(Font, u32), Option<Rc<MonospaceWidths>>>);
+struct MonospaceCache(HashMap<(Font, u32, u32), Option<Rc<MonospaceWidths>>>);
 
 impl Global for MonospaceCache {}
 
