@@ -1,9 +1,9 @@
 use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
-    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length,
-    Pixels, Position, SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
-    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
+    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, GridTrack, Hsla, JustifyContent,
+    Length, Pixels, Position, SharedString, StrikethroughStyle, StyleRefinement, TextAlign,
+    TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -760,6 +760,21 @@ pub trait Styled: Sized {
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);
+        self
+    }
+
+    /// Sets the column tracks of this element, each sized as given, as CSS's
+    /// `grid-template-columns`: `[GridTrack::length(px(100.)), GridTrack::fr(1.)]`.
+    /// Where set, they take the place of [`Styled::grid_cols`].
+    fn grid_template_cols(mut self, tracks: impl IntoIterator<Item = GridTrack>) -> Self {
+        self.style().grid_col_tracks = Some(tracks.into_iter().collect());
+        self
+    }
+
+    /// Sets the row tracks of this element, each sized as given, as CSS's
+    /// `grid-template-rows`. Where set, they take the place of [`Styled::grid_rows`].
+    fn grid_template_rows(mut self, tracks: impl IntoIterator<Item = GridTrack>) -> Self {
+        self.style().grid_row_tracks = Some(tracks.into_iter().collect());
         self
     }
 

@@ -895,6 +895,8 @@ layout_style! {
     flex_shrink: f32,
     grid_rows: Option<GridTemplate>,
     grid_cols: Option<GridTemplate>,
+    grid_row_tracks: Option<Vec<crate::GridTrack>>,
+    grid_col_tracks: Option<Vec<crate::GridTrack>>,
     grid_location: Option<crate::GridLocation>,
 }
 
@@ -973,8 +975,14 @@ impl LayoutStyle {
             flex_basis: self.flex_basis.to_taffy(rem_size, scale_factor),
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
-            grid_template_rows: to_grid_repeat(&self.grid_rows),
-            grid_template_columns: to_grid_repeat(&self.grid_cols),
+            grid_template_rows: match &self.grid_row_tracks {
+                Some(tracks) => to_grid_tracks(tracks, rem_size, scale_factor),
+                None => to_grid_repeat(&self.grid_rows),
+            },
+            grid_template_columns: match &self.grid_col_tracks {
+                Some(tracks) => to_grid_tracks(tracks, rem_size, scale_factor),
+                None => to_grid_repeat(&self.grid_cols),
+            },
             grid_row: self
                 .grid_location
                 .as_ref()
@@ -1016,6 +1024,61 @@ impl ToTaffy<taffy::style::Dimension> for Length {
             Length::Auto => taffy::prelude::Dimension::auto(),
         }
     }
+}
+
+/// A track list as Taffy takes it, each track sized as given.
+fn to_grid_tracks<S: taffy::style::CheapCloneStr>(
+    tracks: &[crate::GridTrack],
+    rem_size: Pixels,
+    scale_factor: f32,
+) -> Vec<taffy::GridTemplateComponent<S>> {
+    use taffy::style::{MaxTrackSizingFunction, MinTrackSizingFunction, RepetitionCount};
+    use taffy::style_helpers::{TaffyAuto, TaffyMaxContent, TaffyMinContent};
+
+    let min = |size: crate::TrackSize| -> MinTrackSizingFunction {
+        match size {
+            crate::TrackSize::Length(length) => {
+                ToTaffy::<taffy::style::LengthPercentage>::to_taffy(&length, rem_size, scale_factor)
+                    .into()
+            }
+            // `fr` is no minimum; CSS takes it as `auto`.
+            crate::TrackSize::Fr(_) | crate::TrackSize::Auto => MinTrackSizingFunction::AUTO,
+            crate::TrackSize::MinContent => MinTrackSizingFunction::MIN_CONTENT,
+            crate::TrackSize::MaxContent => MinTrackSizingFunction::MAX_CONTENT,
+        }
+    };
+    let max = |size: crate::TrackSize| -> MaxTrackSizingFunction {
+        match size {
+            crate::TrackSize::Length(length) => {
+                ToTaffy::<taffy::style::LengthPercentage>::to_taffy(&length, rem_size, scale_factor)
+                    .into()
+            }
+            crate::TrackSize::Fr(flex) => taffy::style_helpers::fr(flex),
+            crate::TrackSize::Auto => MaxTrackSizingFunction::AUTO,
+            crate::TrackSize::MinContent => MaxTrackSizingFunction::MIN_CONTENT,
+            crate::TrackSize::MaxContent => MaxTrackSizingFunction::MAX_CONTENT,
+        }
+    };
+    let sizing = |track: &crate::TrackSizing| -> taffy::style::TrackSizingFunction {
+        taffy::geometry::MinMax {
+            min: min(track.min),
+            max: max(track.max),
+        }
+    };
+    tracks
+        .iter()
+        .map(|track| match track {
+            crate::GridTrack::Single(track) => taffy::GridTemplateComponent::Single(sizing(track)),
+            crate::GridTrack::Repeat(count, repeated) => {
+                let count = match count {
+                    crate::GridRepeat::Count(count) => RepetitionCount::Count(*count),
+                    crate::GridRepeat::AutoFill => RepetitionCount::AutoFill,
+                    crate::GridRepeat::AutoFit => RepetitionCount::AutoFit,
+                };
+                taffy::style_helpers::repeat(count, repeated.iter().map(sizing).collect())
+            }
+        })
+        .collect()
 }
 
 impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {

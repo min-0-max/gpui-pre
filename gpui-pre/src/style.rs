@@ -174,6 +174,130 @@ pub struct GridTemplate {
     pub min_size: GridTemplateMinSize,
 }
 
+/// One bound of a grid track's size, as a CSS track size.
+#[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum TrackSize {
+    /// A length, or a fraction of the grid container's size.
+    Length(DefiniteLength),
+    /// A share of the space left (`fr`). As a minimum it is `auto`, as in CSS.
+    Fr(f32),
+    /// `auto`
+    Auto,
+    /// `min-content`
+    MinContent,
+    /// `max-content`
+    MaxContent,
+}
+
+/// The size of one grid track, between a minimum and a maximum, as CSS's `minmax()`.
+#[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TrackSizing {
+    /// The smallest the track gets.
+    pub min: TrackSize,
+    /// The largest the track gets.
+    pub max: TrackSize,
+}
+
+impl TrackSizing {
+    /// A track of the given length: `100px`, `50%`.
+    pub fn length(length: impl Into<DefiniteLength>) -> Self {
+        let length = TrackSize::Length(length.into());
+        Self::minmax(length, length)
+    }
+
+    /// A share of the space left: `1fr`, which is `minmax(auto, 1fr)`.
+    pub fn fr(flex: f32) -> Self {
+        Self::minmax(TrackSize::Auto, TrackSize::Fr(flex))
+    }
+
+    /// `auto`
+    pub fn auto() -> Self {
+        Self::minmax(TrackSize::Auto, TrackSize::Auto)
+    }
+
+    /// `min-content`
+    pub fn min_content() -> Self {
+        Self::minmax(TrackSize::MinContent, TrackSize::MinContent)
+    }
+
+    /// `max-content`
+    pub fn max_content() -> Self {
+        Self::minmax(TrackSize::MaxContent, TrackSize::MaxContent)
+    }
+
+    /// `minmax(min, max)`, such as `minmax(0, 1fr)`.
+    pub fn minmax(min: TrackSize, max: TrackSize) -> Self {
+        Self { min, max }
+    }
+}
+
+/// How many times a `repeat()` repeats its tracks.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum GridRepeat {
+    /// This many times.
+    Count(u16),
+    /// `auto-fill`: as many times as fit, keeping the empty tracks.
+    AutoFill,
+    /// `auto-fit`: as many times as fit, collapsing the empty tracks.
+    AutoFit,
+}
+
+/// One entry of a grid's track list, as in CSS's `grid-template-columns`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum GridTrack {
+    /// One track.
+    Single(TrackSizing),
+    /// `repeat(count, tracks)`
+    Repeat(GridRepeat, Vec<TrackSizing>),
+}
+
+impl GridTrack {
+    /// A track of the given length: `100px`, `50%`.
+    pub fn length(length: impl Into<DefiniteLength>) -> Self {
+        Self::Single(TrackSizing::length(length))
+    }
+
+    /// A share of the space left: `1fr`, which is `minmax(auto, 1fr)`.
+    pub fn fr(flex: f32) -> Self {
+        Self::Single(TrackSizing::fr(flex))
+    }
+
+    /// `auto`
+    pub fn auto() -> Self {
+        Self::Single(TrackSizing::auto())
+    }
+
+    /// `min-content`
+    pub fn min_content() -> Self {
+        Self::Single(TrackSizing::min_content())
+    }
+
+    /// `max-content`
+    pub fn max_content() -> Self {
+        Self::Single(TrackSizing::max_content())
+    }
+
+    /// `minmax(min, max)`, such as `minmax(0, 1fr)`.
+    pub fn minmax(min: TrackSize, max: TrackSize) -> Self {
+        Self::Single(TrackSizing::minmax(min, max))
+    }
+
+    /// `repeat(count, tracks)`
+    pub fn repeat(count: u16, tracks: impl IntoIterator<Item = TrackSizing>) -> Self {
+        Self::Repeat(GridRepeat::Count(count), tracks.into_iter().collect())
+    }
+
+    /// `repeat(auto-fill, tracks)`: as many as fit.
+    pub fn auto_fill(tracks: impl IntoIterator<Item = TrackSizing>) -> Self {
+        Self::Repeat(GridRepeat::AutoFill, tracks.into_iter().collect())
+    }
+
+    /// `repeat(auto-fit, tracks)`: as many as fit, the empty ones collapsed.
+    pub fn auto_fit(tracks: impl IntoIterator<Item = TrackSizing>) -> Self {
+        Self::Repeat(GridRepeat::AutoFit, tracks.into_iter().collect())
+    }
+}
+
 /// The CSS styling that can be applied to an element via the `Styled` trait
 #[derive(Clone, Refineable, Debug)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -308,6 +432,14 @@ pub struct Style {
     /// The row span of this element
     /// Equivalent to the Tailwind `grid-rows-<number>`
     pub grid_rows: Option<GridTemplate>,
+
+    /// The column tracks of this element, each sized as given, as CSS's
+    /// `grid-template-columns`. Where set, it takes the place of `grid_cols`.
+    pub grid_col_tracks: Option<Vec<GridTrack>>,
+
+    /// The row tracks of this element, each sized as given, as CSS's
+    /// `grid-template-rows`. Where set, it takes the place of `grid_rows`.
+    pub grid_row_tracks: Option<Vec<GridTrack>>,
 
     /// The grid location of this element
     pub grid_location: Option<GridLocation>,
@@ -816,6 +948,8 @@ impl Default for Style {
             opacity: None,
             grid_rows: None,
             grid_cols: None,
+            grid_col_tracks: None,
+            grid_row_tracks: None,
             grid_location: None,
 
             #[cfg(debug_assertions)]
