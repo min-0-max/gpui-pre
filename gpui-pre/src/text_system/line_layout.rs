@@ -807,6 +807,48 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
 pub struct FontRun {
     pub len: usize,
     pub font_id: FontId,
+    /// The space added after every grapheme cluster of the run, as CSS `letter-spacing` adds it:
+    /// the last cluster of the run is followed by it too, and a negative value tightens the text.
+    pub letter_spacing: Pixels,
+}
+
+/// Adds the letter spacing of each run to a line that a platform text system shaped.
+///
+/// Every grapheme cluster of a run is followed by the run's letter spacing, so a glyph moves right by the
+/// spacing of every cluster that ends at or before its index, and the width of the line grows by the
+/// spacing of every cluster. The ascent and the descent stay as shaped. Each platform text system
+/// (CoreText, DirectWrite, cosmic-text) calls this on the line it shaped, so the three agree with the
+/// spacing that CSS `letter-spacing` gives the same text.
+pub fn apply_letter_spacing(layout: &mut LineLayout, text: &str, runs: &[FontRun]) {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if runs.iter().all(|run| run.letter_spacing == Pixels::ZERO) {
+        return;
+    }
+    // The start of every cluster and the spacing of the clusters before it.
+    let mut starts: Vec<(usize, Pixels)> = Vec::new();
+    let mut total = Pixels::ZERO;
+    let mut run_index = 0;
+    let mut run_end = runs.first().map_or(0, |run| run.len);
+    for (start, _) in text.grapheme_indices(true) {
+        while start >= run_end && run_index + 1 < runs.len() {
+            run_index += 1;
+            run_end += runs[run_index].len;
+        }
+        starts.push((start, total));
+        if start < run_end {
+            total += runs[run_index].letter_spacing;
+        }
+    }
+    for run in layout.runs.iter_mut() {
+        for glyph in run.glyphs.iter_mut() {
+            let cluster = starts.partition_point(|&(start, _)| start <= glyph.index);
+            if cluster > 0 {
+                glyph.position.x += starts[cluster - 1].1;
+            }
+        }
+    }
+    layout.width += total;
 }
 
 trait AsCacheKeyRef {
@@ -1083,6 +1125,72 @@ mod tests {
         assert_eq!(positions, vec![0., 0., 8.]);
     }
 
+    // F2115: CSS letter-spacing follows every grapheme cluster, the last one too; a mark adds none of
+    // its own, each run spaces its own clusters, and the ascent and the descent stay as shaped.
+    #[test]
+    fn letter_spacing_follows_every_cluster_of_each_run() {
+        // "e\u{301}a" then "가b": clusters e\u{301} (0..3), a (3), 가 (4..7), b (7).
+        let text = "e\u{301}a\u{ac00}b";
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(1., 1),
+            glyph_at(6., 3),
+            glyph_at(12., 4),
+            glyph_at(22., 7),
+        ]);
+        layout.width = px(28.);
+        let runs = [
+            FontRun {
+                len: 4,
+                font_id: FontId(0),
+                letter_spacing: px(0.5),
+            },
+            FontRun {
+                len: 4,
+                font_id: FontId(0),
+                letter_spacing: px(2.),
+            },
+        ];
+
+        apply_letter_spacing(&mut layout, text, &runs);
+
+        assert_eq!(glyph_x_positions(&layout), vec![0., 1., 6.5, 13., 25.]);
+        assert_eq!(layout.width, px(28. + 0.5 * 2. + 2. * 2.));
+        assert_eq!((layout.ascent, layout.descent), (px(12.), px(4.)));
+    }
+
+    #[test]
+    fn a_zero_letter_spacing_leaves_the_shaped_line() {
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(7., 1)]);
+        let runs = [FontRun {
+            len: 2,
+            font_id: FontId(0),
+            letter_spacing: Pixels::ZERO,
+        }];
+
+        apply_letter_spacing(&mut layout, "ab", &runs);
+
+        assert_eq!(glyph_x_positions(&layout), vec![0., 7.]);
+        assert_eq!(layout.width, px(100.));
+    }
+
+    // F2115: a negative spacing tightens, as CSS letter-spacing does.
+    #[test]
+    fn a_negative_letter_spacing_tightens_the_line() {
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(7., 1), glyph_at(14., 2)]);
+        layout.width = px(21.);
+        let runs = [FontRun {
+            len: 3,
+            font_id: FontId(0),
+            letter_spacing: px(-1.),
+        }];
+
+        apply_letter_spacing(&mut layout, "abc", &runs);
+
+        assert_eq!(glyph_x_positions(&layout), vec![0., 6., 12.]);
+        assert_eq!(layout.width, px(18.));
+    }
+
     #[test]
     fn test_force_width_multiple_combining_marks() {
         let cell_width = px(8.);
@@ -1134,6 +1242,7 @@ mod tests {
         let runs = [FontRun {
             len: 2,
             font_id: FontId(1),
+            letter_spacing: crate::Pixels::ZERO,
         }];
 
         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
@@ -1152,6 +1261,7 @@ mod tests {
         let runs = [FontRun {
             len: text.len(),
             font_id: FontId(1),
+            letter_spacing: crate::Pixels::ZERO,
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
 

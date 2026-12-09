@@ -210,7 +210,10 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        self.0.write().layout_line(text, font_size, font_runs)
+        let mut layout = self.0.write().layout_line(text, font_size, font_runs);
+        // CoreText sets the line with no tracking; the letter spacing of the runs is added after it.
+        gpui::apply_letter_spacing(&mut layout, text, font_runs);
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -787,6 +790,90 @@ mod tests {
     };
     use std::sync::Arc;
 
+    // F2115: the spec sets a section caption with CSS `letter-spacing` (.04em), which page and mygo add
+    // after every character. CoreText sets the line with no tracking, and the text system adds the same
+    // spacing: each glyph moves right by the spacing of the clusters before it, the width grows by the
+    // spacing of every cluster, and the ascent and the descent stay as CoreText measured them.
+    #[test]
+    fn letter_spacing_matches_css_letter_spacing() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        for size in [10., 11., 12., 13.] {
+            let size = gpui::px(size);
+            let spacing = size * 0.04;
+            for text in [
+                "PROJECTS",
+                "Plugins \u{d50c}\u{b7ec}\u{adf8}\u{c778}",
+                "Cafe\u{301} 0123",
+            ] {
+                let layout = |letter_spacing: gpui::Pixels| {
+                    fonts.layout_line(
+                        text,
+                        size,
+                        &[FontRun {
+                            font_id,
+                            len: text.len(),
+                            letter_spacing,
+                        }],
+                    )
+                };
+                let plain = layout(gpui::Pixels::ZERO);
+                let spaced = layout(spacing);
+                // The start of every grapheme cluster: the combining acute joins its letter.
+                let starts = text
+                    .char_indices()
+                    .filter(|&(_, c)| c != '\u{301}')
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                let near = |measured: gpui::Pixels, expected: gpui::Pixels| {
+                    (f32::from(measured) - f32::from(expected)).abs() < 0.001
+                };
+                let expected_width = plain.width + spacing * starts.len() as f32;
+                assert!(
+                    near(spaced.width, expected_width),
+                    "{text:?} at {size:?}: width {:?}, expected {:?}",
+                    spaced.width,
+                    expected_width
+                );
+                assert_eq!(spaced.ascent, plain.ascent, "{text:?} at {size:?}");
+                assert_eq!(spaced.descent, plain.descent, "{text:?} at {size:?}");
+                assert_eq!(spaced.len, plain.len, "{text:?} at {size:?}");
+                let glyphs = |line: &gpui::LineLayout| {
+                    line.runs
+                        .iter()
+                        .flat_map(|run| {
+                            run.glyphs.iter().map(|glyph| (glyph.index, glyph.position))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let (plain_glyphs, spaced_glyphs) = (glyphs(&plain), glyphs(&spaced));
+                assert_eq!(
+                    plain_glyphs.len(),
+                    spaced_glyphs.len(),
+                    "{text:?} at {size:?}"
+                );
+                for (&(index, at), &(spaced_index, spaced_at)) in
+                    plain_glyphs.iter().zip(&spaced_glyphs)
+                {
+                    assert_eq!(index, spaced_index, "{text:?} at {size:?}");
+                    let before = starts
+                        .iter()
+                        .filter(|&&start| start <= index)
+                        .count()
+                        .saturating_sub(1);
+                    let expected_x = at.x + spacing * before as f32;
+                    assert!(
+                        near(spaced_at.x, expected_x),
+                        "{text:?} at {size:?}: glyph of byte {index} at {:?}, expected {:?}",
+                        spaced_at.x,
+                        expected_x
+                    );
+                    assert_eq!(spaced_at.y, at.y, "{text:?} at {size:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_reload_family_with_features_and_fallbacks() {
         let fonts = AppleTextSystem::new();
@@ -804,6 +891,7 @@ mod tests {
             &[FontRun {
                 font_id: configured_id,
                 len: 6,
+                letter_spacing: gpui::Pixels::ZERO,
             }],
         );
         assert_eq!(layout.len, 6);
@@ -840,6 +928,7 @@ mod tests {
                 &[FontRun {
                     font_id,
                     len: text.len(),
+                    letter_spacing: gpui::Pixels::ZERO,
                 }],
             );
             assert_eq!(f32::from(layout.width), width, "{size} px");
@@ -852,10 +941,12 @@ mod tests {
                     FontRun {
                         font_id,
                         len: bom.len(),
+                        letter_spacing: gpui::Pixels::ZERO,
                     },
                     FontRun {
                         font_id,
                         len: text.len(),
+                        letter_spacing: gpui::Pixels::ZERO,
                     },
                 ],
             );
@@ -876,7 +967,11 @@ mod tests {
         let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
             let runs = runs
                 .iter()
-                .map(|&(font_id, len)| FontRun { font_id, len })
+                .map(|&(font_id, len)| FontRun {
+                    font_id,
+                    len,
+                    letter_spacing: gpui::Pixels::ZERO,
+                })
                 .collect::<Vec<_>>();
             fonts
                 .layout_line(text, px(16.), &runs)
@@ -938,6 +1033,7 @@ mod tests {
         let mut style = FontRun {
             font_id,
             len: line.len(),
+            letter_spacing: gpui::Pixels::ZERO,
         };
 
         let layout = fonts.layout_line(line, px(16.), &[style]);
@@ -959,10 +1055,12 @@ mod tests {
             FontRun {
                 len: "\u{feff}".len(),
                 font_id,
+                letter_spacing: gpui::Pixels::ZERO,
             },
             FontRun {
                 len: "ab".len(),
                 font_id,
+                letter_spacing: gpui::Pixels::ZERO,
             },
         ];
         let layout = fonts.layout_line(line, px(16.), font_runs);
@@ -981,8 +1079,16 @@ mod tests {
 
         let text = "hello world";
         let font_runs = &[
-            FontRun { font_id, len: 5 }, // "hello"
-            FontRun { font_id, len: 6 }, // " world"
+            FontRun {
+                font_id,
+                len: 5,
+                letter_spacing: gpui::Pixels::ZERO,
+            }, // "hello"
+            FontRun {
+                font_id,
+                len: 6,
+                letter_spacing: gpui::Pixels::ZERO,
+            }, // " world"
         ];
 
         let layout = fonts.layout_line(text, px(16.), font_runs);
@@ -1002,11 +1108,16 @@ mod tests {
         // Test with different font runs - should not insert ZWNJ
         let font_id2 = fonts.font_id(&font("Times")).unwrap_or(font_id);
         let font_runs_different = &[
-            FontRun { font_id, len: 5 }, // "hello"
+            FontRun {
+                font_id,
+                len: 5,
+                letter_spacing: gpui::Pixels::ZERO,
+            }, // "hello"
             // " world"
             FontRun {
                 font_id: font_id2,
                 len: 6,
+                letter_spacing: gpui::Pixels::ZERO,
             },
         ];
 
@@ -1031,15 +1142,31 @@ mod tests {
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
 
         let text = "hello";
-        let font_runs = &[FontRun { font_id, len: 5 }];
+        let font_runs = &[FontRun {
+            font_id,
+            len: 5,
+            letter_spacing: gpui::Pixels::ZERO,
+        }];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());
 
         let text = "abc";
         let font_runs = &[
-            FontRun { font_id, len: 1 }, // "a"
-            FontRun { font_id, len: 1 }, // "b"
-            FontRun { font_id, len: 1 }, // "c"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: gpui::Pixels::ZERO,
+            }, // "a"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: gpui::Pixels::ZERO,
+            }, // "b"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: gpui::Pixels::ZERO,
+            }, // "c"
         ];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());

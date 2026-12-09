@@ -175,14 +175,18 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.state
+        let mut layout = self
+            .state
             .write()
             .layout_line(&self.components, text, font_size, runs)
             .log_err()
             .unwrap_or(LineLayout {
                 font_size,
                 ..Default::default()
-            })
+            });
+        // DirectWrite lays the line out with no character spacing; the spacing of the runs is added after it.
+        gpui::apply_letter_spacing(&mut layout, text, runs);
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -443,6 +447,7 @@ impl DirectWriteState {
                     segment_runs.push(FontRun {
                         len,
                         font_id: run.font_id,
+                        letter_spacing: run.letter_spacing,
                     });
                 }
                 remaining_bytes -= len;
@@ -1800,9 +1805,99 @@ mod tests {
     use super::DirectWriteTextSystem;
     use crate::direct_write::ClusterAnalyzer;
     use anyhow::Result;
-    use gpui::{Font, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px};
+    use gpui::{
+        Font, FontRun, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px,
+    };
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+
+    // F2115: the spec sets a section caption with CSS `letter-spacing` (.04em), which page and mygo add
+    // after every character. DirectWrite sets the line with no tracking, and the text system adds the same
+    // spacing: each glyph moves right by the spacing of the clusters before it, the width grows by the
+    // spacing of every cluster, and the ascent and the descent stay as DirectWrite measured them.
+    #[test]
+    fn letter_spacing_matches_css_letter_spacing() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        for size in [10., 11., 12., 13.] {
+            let size = gpui::px(size);
+            let spacing = size * 0.04;
+            for text in [
+                "PROJECTS",
+                "Plugins \u{d50c}\u{b7ec}\u{adf8}\u{c778}",
+                "Cafe\u{301} 0123",
+            ] {
+                let layout = |letter_spacing: gpui::Pixels| {
+                    fonts.layout_line(
+                        text,
+                        size,
+                        &[FontRun {
+                            font_id,
+                            len: text.len(),
+                            letter_spacing,
+                        }],
+                    )
+                };
+                let plain = layout(gpui::Pixels::ZERO);
+                let spaced = layout(spacing);
+                // The start of every grapheme cluster: the combining acute joins its letter.
+                let starts = text
+                    .char_indices()
+                    .filter(|&(_, c)| c != '\u{301}')
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                let near = |measured: gpui::Pixels, expected: gpui::Pixels| {
+                    (f32::from(measured) - f32::from(expected)).abs() < 0.001
+                };
+                let expected_width = plain.width + spacing * starts.len() as f32;
+                assert!(
+                    near(spaced.width, expected_width),
+                    "{text:?} at {size:?}: width {:?}, expected {:?}",
+                    spaced.width,
+                    expected_width
+                );
+                assert_eq!(spaced.ascent, plain.ascent, "{text:?} at {size:?}");
+                assert_eq!(spaced.descent, plain.descent, "{text:?} at {size:?}");
+                assert_eq!(spaced.len, plain.len, "{text:?} at {size:?}");
+                let glyphs = |line: &gpui::LineLayout| {
+                    line.runs
+                        .iter()
+                        .flat_map(|run| {
+                            run.glyphs.iter().map(|glyph| (glyph.index, glyph.position))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let (plain_glyphs, spaced_glyphs) = (glyphs(&plain), glyphs(&spaced));
+                assert_eq!(
+                    plain_glyphs.len(),
+                    spaced_glyphs.len(),
+                    "{text:?} at {size:?}"
+                );
+                for (&(index, at), &(spaced_index, spaced_at)) in
+                    plain_glyphs.iter().zip(&spaced_glyphs)
+                {
+                    assert_eq!(index, spaced_index, "{text:?} at {size:?}");
+                    let before = starts
+                        .iter()
+                        .filter(|&&start| start <= index)
+                        .count()
+                        .saturating_sub(1);
+                    let expected_x = at.x + spacing * before as f32;
+                    assert!(
+                        near(spaced_at.x, expected_x),
+                        "{text:?} at {size:?}: glyph of byte {index} at {:?}, expected {:?}",
+                        spaced_at.x,
+                        expected_x
+                    );
+                    assert_eq!(spaced_at.y, at.y, "{text:?} at {size:?}");
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
