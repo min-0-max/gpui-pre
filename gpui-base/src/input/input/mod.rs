@@ -1,6 +1,6 @@
 use gpui::{App, Entity, IntoElement, RenderOnce, Window};
 
-use super::{InputBaseState, InputMode};
+use super::{InputAccessibility, InputBaseState, InputMode};
 
 /// State for a single-line text input.
 ///
@@ -17,6 +17,7 @@ pub type InputState = InputBaseState<InputMode>;
 pub struct Input {
     presentation: super::InlineTokenPresentation,
     state: Entity<InputState>,
+    label: Option<gpui::SharedString>,
 }
 
 impl Input {
@@ -24,7 +25,15 @@ impl Input {
         Self {
             state: state.clone(),
             presentation: Default::default(),
+            label: None,
         }
+    }
+
+    /// accessibility_label sets the accessible name of the input, which the state exposes as its aria label. It is the name of a field
+    /// that has no visible label of its own, as a text field of a settings page.
+    pub fn accessibility_label(mut self, label: impl Into<gpui::SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
     }
     /// The element each atomic token renders as; the input keeps editing and history.
     pub fn token<R: IntoElement>(
@@ -54,8 +63,13 @@ impl Input {
 
 impl RenderOnce for Input {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let label = self.label;
         self.state.update(cx, |state, _| {
-            state.set_token_presentation(self.presentation)
+            state.set_token_presentation(self.presentation);
+            // The accessible name is set on the state, which draws the element that the window exposes.
+            if let Some(label) = label {
+                state.set_accessibility(InputAccessibility::new(None).with_label(Some(label)));
+            }
         });
         self.state
     }
