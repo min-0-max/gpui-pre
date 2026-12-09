@@ -251,6 +251,7 @@ features = [
     "resource_manager",
     "sync",
     "dri3",
+    "present",
 ]
 optional = true
 
@@ -267,6 +268,10 @@ package = "zed-xim"
 version = "0.8"
 optional = true
 default-features = false
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies.x11rb]
+version = "0.13.1"
+features = ["xtest"]
 
 [lints.cargo]
 unused_dependencies = "allow"

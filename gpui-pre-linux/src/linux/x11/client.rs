@@ -24,6 +24,7 @@ use x11rb::{
     connection::{Connection, RequestConnection},
     cursor,
     errors::ConnectionError,
+    protocol::present::ConnectionExt as _,
     protocol::randr::ConnectionExt as _,
     protocol::xinput::ConnectionExt,
     protocol::xkb::ConnectionExt as _,
@@ -31,7 +32,7 @@ use x11rb::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
         ConnectionExt as _, EventMask, Visibility,
     },
-    protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
+    protocol::{Event, dri3, present, randr, render, xinput, xkb, xproto},
     resource_manager::Database,
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
@@ -40,6 +41,8 @@ use xim::{AttributeName, Client, InputStyle, x11rb::X11rbClient};
 use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION};
 use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
+use super::crtc::{self, Crtc, FramePacing};
+use super::focus::{self, WindowFocus};
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
@@ -81,9 +84,14 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
-    refresh_state: Option<RefreshState>,
+    /// What paces the frames of the window while it is visible, read when it
+    /// became visible, when it was configured and when a CRTC changed.
+    /// `None` while the window is hidden.
+    pacing: Option<FramePacing>,
+    refresh: Refresh,
     last_visibility: Visibility,
     is_mapped: bool,
+    focus: WindowFocus,
 }
 
 impl WindowRef {
@@ -111,14 +119,15 @@ impl Deref for WindowRef {
     }
 }
 
-enum RefreshState {
-    Hidden {
-        refresh_rate: Duration,
-    },
-    PeriodicRefresh {
-        refresh_rate: Duration,
-        event_loop_token: RegistrationToken,
-    },
+/// The source that draws the frames of a window.
+enum Refresh {
+    /// The window is hidden, or no source can pace it.
+    None,
+    /// A timer at the refresh period of the CRTC that holds the window.
+    Timer(RegistrationToken),
+    /// The Present `NotifyMSC` request with this serial, whose completion
+    /// draws the next frame and sends the next request.
+    Presentation { serial: u32 },
 }
 
 #[derive(Debug)]
@@ -208,8 +217,16 @@ pub struct X11ClientState {
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
     pub(crate) windows: HashMap<xproto::Window, WindowRef>,
+    /// The enabled CRTCs of the screen, read at the start and on each RandR
+    /// screen change and CRTC change event.
+    crtcs: Vec<Crtc>,
+    supports_present: bool,
+    /// The serial of the last Present `NotifyMSC` request of the client.
+    present_serial: u32,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
+    /// The window of each focus proxy.
+    focus_proxies: HashMap<xproto::Window, xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
@@ -256,9 +273,7 @@ impl X11ClientStatePtr {
         let mut state = client.0.borrow_mut();
 
         if let Some(window_ref) = state.windows.remove(&x_window)
-            && let Some(RefreshState::PeriodicRefresh {
-                event_loop_token, ..
-            }) = window_ref.refresh_state
+            && let Refresh::Timer(event_loop_token) = window_ref.refresh
         {
             state.loop_handle.remove(event_loop_token);
         }
@@ -268,6 +283,7 @@ impl X11ClientStatePtr {
         if state.keyboard_focused_window == Some(x_window) {
             state.keyboard_focused_window = None;
         }
+        state.focus_proxies.retain(|_, window| *window != x_window);
         if state.cursor_hidden_window == Some(x_window) {
             state.cursor_hidden_window = None;
         }
@@ -343,12 +359,12 @@ impl Drop for X11Connection {
         let refresh_tokens = state
             .windows
             .values_mut()
-            .filter_map(|window| match window.refresh_state.take() {
-                Some(RefreshState::PeriodicRefresh {
-                    event_loop_token, ..
-                }) => Some(event_loop_token),
-                _ => None,
-            })
+            .filter_map(
+                |window| match std::mem::replace(&mut window.refresh, Refresh::None) {
+                    Refresh::Timer(event_loop_token) => Some(event_loop_token),
+                    Refresh::None | Refresh::Presentation { .. } => None,
+                },
+            )
             .collect::<Vec<_>>();
         for token in refresh_tokens {
             state.loop_handle.remove(token);
@@ -383,6 +399,7 @@ impl X11Connection {
             .with_context(|| format!("failed to connect to X server {display:?}"))?;
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
+        xcb_connection.prefetch_extension_information(present::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(xinput::X11_EXTENSION_NAME)?;
 
@@ -406,6 +423,16 @@ impl X11Connection {
             xinput_version.minor_version,
             supports_xinput_gestures,
         );
+
+        let supports_present = xcb_connection
+            .extension_information(present::X11_EXTENSION_NAME)?
+            .is_some();
+        if supports_present {
+            get_reply(
+                || "Present QueryVersion failed",
+                xcb_connection.present_query_version(1, 0),
+            )?;
+        }
 
         let pointer_device_states =
             current_pointer_device_states(&xcb_connection, &BTreeMap::new()).unwrap_or_default();
@@ -529,8 +556,12 @@ impl X11Connection {
                 resource_database,
                 atoms,
                 windows: HashMap::default(),
+                crtcs: Vec::new(),
+                supports_present,
+                present_serial: 0,
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
+                focus_proxies: HashMap::default(),
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc,
@@ -558,6 +589,15 @@ impl X11Connection {
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
         connection.register_sources(&handle, background_executor)?;
+        {
+            // The selection precedes the reading, so no change falls between them.
+            let mut state = connection.0.0.borrow_mut();
+            let root = state.root();
+            crtc::select_crtc_changes(state.xcb_connection.as_ref(), root)
+                .context("x11: cannot select the RandR changes of the CRTCs")
+                .log_err();
+            state.read_crtcs();
+        }
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -670,6 +710,7 @@ impl X11Client {
             loop {
                 match xcb_connection.poll_for_event() {
                     Ok(Some(event)) => {
+                        let event = self.event_of_window(event);
                         match event {
                             Event::Expose(expose_event) => {
                                 windows_to_refresh.insert(expose_event.window);
@@ -749,6 +790,7 @@ impl X11Client {
             }
 
             for event in events.into_iter() {
+                self.record_user_time(&event);
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -797,6 +839,8 @@ impl X11Client {
                     }
                 }
             }
+
+            self.move_focus_to_targets();
 
             for x_window in windows_to_refresh {
                 let window = self
@@ -875,12 +919,207 @@ impl X11Client {
         }
     }
 
+    /// Reads a key of a focus proxy as a key of its window before the XIM filter, so the keyboard
+    /// focus window, the XIM client window and the XIM focus window stay the window.
+    fn event_of_window(&self, event: Event) -> Event {
+        let state = self.0.borrow();
+        match event {
+            Event::KeyPress(key) => match state.focus_proxies.get(&key.event) {
+                Some(&window) => Event::KeyPress(focus::key_event_of_window(key, window)),
+                None => Event::KeyPress(key),
+            },
+            Event::KeyRelease(key) => match state.focus_proxies.get(&key.event) {
+                Some(&window) => Event::KeyRelease(focus::key_event_of_window(key, window)),
+                None => Event::KeyRelease(key),
+            },
+            event => event,
+        }
+    }
+
+    /// Sets `_NET_WM_USER_TIME` of a window to the time of a key or a button press that it
+    /// receives, which a window manager compares with the time of an activation.
+    fn record_user_time(&self, event: &Event) {
+        let (x_window, time) = match event {
+            Event::KeyPress(key) => (key.event, key.time),
+            Event::XinputButtonPress(press)
+                if matches!(
+                    button_or_scroll_from_event_detail(press.detail),
+                    Some(ButtonOrScroll::Button(_))
+                ) =>
+            {
+                (press.event, press.time)
+            }
+            _ => return,
+        };
+        let state = self.0.borrow();
+        if state.windows.contains_key(&x_window) {
+            focus::set_user_time(&state.xcb_connection, x_window, time, &state.atoms).log_err();
+        }
+    }
+
+    /// Gives the focus to the target of the keyboard of each window that an `XI_FocusIn` of
+    /// this turn left the focus on, after the events of the turn, so a `WM_TAKE_FOCUS` among
+    /// them moves first with its own time. A window manager does not send `WM_TAKE_FOCUS` at
+    /// every activation, and none runs in some sessions.
+    fn move_focus_to_targets(&self) {
+        let mut state = self.0.borrow_mut();
+        let moves = state
+            .windows
+            .iter_mut()
+            .filter_map(|(x_window, window_ref)| {
+                let time = window_ref.focus.focus_in_on_window.take()?;
+                Some((*x_window, window_ref.focus.proxy, time))
+            })
+            .collect::<Vec<_>>();
+        for (x_window, proxy, time) in moves {
+            match focus::move_focus_from_window(
+                &state.xcb_connection,
+                x_window,
+                proxy,
+                &state.atoms,
+                time,
+            ) {
+                Ok(true) => {
+                    if let Some(window_ref) = state.windows.get_mut(&x_window) {
+                        window_ref.focus.record_activation(time);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => log::error!(
+                    "x11: cannot give the focus of window {x_window:#x} to the target of its keyboard: {error:#}"
+                ),
+            }
+        }
+    }
+
+    /// Answers `WM_TAKE_FOCUS` of the Locally Active model of ICCCM 4.1.7: records its time as
+    /// the time of the activation and gives the focus to the target of the keyboard with it.
+    fn take_focus(&self, x_window: xproto::Window, time: xproto::Timestamp) {
+        let mut state = self.0.borrow_mut();
+        let Some(window_ref) = state.windows.get_mut(&x_window) else {
+            return;
+        };
+        window_ref.focus.record_activation(time);
+        let proxy = window_ref.focus.proxy;
+        let result = focus::read_focus_target(&state.xcb_connection, x_window, proxy, &state.atoms)
+            .and_then(|target| focus::give_focus(&state.xcb_connection, target, time));
+        if let Err(error) = result {
+            log::error!("x11: cannot take the focus for window {x_window:#x}: {error:#}");
+        }
+    }
+
+    /// Gives the focus to the new target of the keyboard of a window while the focus lies in
+    /// the window, with the time of its last activation.
+    fn focus_target_changed(&self, x_window: xproto::Window) {
+        let state = self.0.borrow();
+        let Some(window_ref) = state.windows.get(&x_window) else {
+            return;
+        };
+        if !window_ref.focus.focused {
+            return;
+        }
+        let time = window_ref
+            .focus
+            .activation_time
+            .unwrap_or(x11rb::CURRENT_TIME);
+        let result = focus::read_focus_target(
+            &state.xcb_connection,
+            x_window,
+            window_ref.focus.proxy,
+            &state.atoms,
+        )
+        .and_then(|target| focus::give_focus(&state.xcb_connection, target, time));
+        if let Err(error) = result {
+            log::error!(
+                "x11: cannot give the focus of window {x_window:#x} to its new target: {error:#}"
+            );
+        }
+    }
+
+    /// The window is active from an `XI_FocusIn` with a detail other than `NotifyInferior`;
+    /// the input method and the AccessKit focus follow the focus of the proxy.
+    fn handle_focus_in(&self, event: xinput::FocusInEvent) -> Option<()> {
+        if !focus::is_handled_mode(event.mode) {
+            return None;
+        }
+        let mut state = self.0.borrow_mut();
+        if let Some(&x_window) = state.focus_proxies.get(&event.event) {
+            if let Some(handler) = state.xim_handler.as_mut() {
+                handler.window = x_window;
+            }
+            drop(state);
+            self.enable_ime();
+            self.get_window(x_window)?.set_accessibility_focus(true);
+            return Some(());
+        }
+        let window_ref = state.windows.get_mut(&event.event)?;
+        if focus::leaves_focus_on_window(event.detail) {
+            window_ref.focus.focus_in_on_window = Some(event.time);
+        }
+        if event.detail == xinput::NotifyDetail::INFERIOR {
+            return Some(());
+        }
+        window_ref.focus.focused = true;
+        let window = window_ref.window.clone();
+        state.keyboard_focused_window = Some(event.event);
+        drop(state);
+        window.set_active(true);
+        Some(())
+    }
+
+    /// The window is inactive from an `XI_FocusOut` with a detail other than `NotifyInferior`;
+    /// an `XI_FocusOut` of the proxy ends the composition and the AccessKit focus.
+    fn handle_focus_out(&self, event: xinput::FocusOutEvent) -> Option<()> {
+        if !focus::is_handled_mode(event.mode) {
+            return None;
+        }
+        let mut state = self.0.borrow_mut();
+        if let Some(&x_window) = state.focus_proxies.get(&event.event) {
+            if let Some(compose_state) = state.compose_state.as_mut() {
+                compose_state.reset();
+            }
+            state.pre_edit_text.take();
+            drop(state);
+            self.reset_ime();
+            let window = self.get_window(x_window)?;
+            window.handle_ime_delete();
+            window.set_accessibility_focus(false);
+            return Some(());
+        }
+        if event.detail == xinput::NotifyDetail::INFERIOR {
+            return Some(());
+        }
+        let window_ref = state.windows.get_mut(&event.event)?;
+        window_ref.focus.focused = false;
+        let window = window_ref.window.clone();
+        // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
+        reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+        if state.keyboard_focused_window == Some(event.event) {
+            state.keyboard_focused_window = None;
+        }
+        state.restore_cursor_after_hide();
+        drop(state);
+        window.set_active(false);
+        Some(())
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
             .windows
             .get(&win)
             .map(|window_reference| window_reference.window.clone())
+    }
+
+    /// Reads the CRTCs again after RandR announced a change of the screen or
+    /// of a CRTC, and paces each window by the CRTC that now holds it.
+    fn crtcs_changed(&self) {
+        let mut state = self.0.borrow_mut();
+        state.read_crtcs();
+        let windows = state.windows.keys().copied().collect::<Vec<_>>();
+        for x_window in windows {
+            state.update_refresh_loop(x_window);
+        }
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
@@ -909,7 +1148,19 @@ impl X11Client {
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
                 let [atom, arg1, arg2, arg3, arg4] = event.data.as_data32();
-                let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
+                let (delete_window_atom, protocols_atom, take_focus_atom) = {
+                    let atoms = &self.0.borrow().atoms;
+                    (
+                        atoms.WM_DELETE_WINDOW,
+                        atoms.WM_PROTOCOLS,
+                        atoms.WM_TAKE_FOCUS,
+                    )
+                };
+
+                if event.type_ == protocols_atom && atom == take_focus_atom {
+                    self.take_focus(event.window, arg1);
+                    return Some(());
+                }
 
                 if atom == delete_window_atom {
                     if window.should_close() {
@@ -1055,40 +1306,50 @@ impl X11Client {
                     .set_bounds(bounds)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+                // A move or a resize can place the window on another CRTC.
+                self.0.borrow_mut().update_refresh_loop(event.window);
+            }
+            Event::RandrScreenChangeNotify(_) => self.crtcs_changed(),
+            Event::RandrNotify(event) if event.sub_code == randr::Notify::CRTC_CHANGE => {
+                self.crtcs_changed();
+            }
+            Event::PresentCompleteNotify(event) => {
+                let mut state = self.0.borrow_mut();
+                let window_ref = state.windows.get(&event.window)?;
+                // A completion of a request that an earlier pacing sent draws nothing.
+                if !matches!(window_ref.refresh, Refresh::Presentation { serial } if serial == event.serial)
+                {
+                    return None;
+                }
+                let window = window_ref.window.clone();
+                let refresh = state.request_presentation(event.window);
+                if let Some(window_ref) = state.windows.get_mut(&event.window) {
+                    window_ref.refresh = refresh;
+                }
+                drop(state);
+                window.refresh(RequestFrameOptions {
+                    require_presentation: false,
+                    force_render: false,
+                    signal_at: PlatformFrameSignal::capture(Instant::now),
+                    signal_source: FrameRequestSource::NativeCallback,
+                });
             }
             Event::PropertyNotify(event) => {
+                if event.atom == self.0.borrow().atoms._GPUI_FOCUS_TARGET {
+                    self.focus_target_changed(event.window);
+                    return Some(());
+                }
                 let window = self.get_window(event.window)?;
                 window
                     .property_notify(event)
                     .context("X11: Failed to handle property notify")
                     .log_err();
             }
-            Event::FocusIn(event) => {
-                let window = self.get_window(event.event)?;
-                window.set_active(true);
-                let mut state = self.0.borrow_mut();
-                state.keyboard_focused_window = Some(event.event);
-                if let Some(handler) = state.xim_handler.as_mut() {
-                    handler.window = event.event;
-                }
-                drop(state);
-                self.enable_ime();
+            Event::XinputFocusIn(event) => {
+                self.handle_focus_in(event);
             }
-            Event::FocusOut(event) => {
-                let window = self.get_window(event.event)?;
-                window.set_active(false);
-                let mut state = self.0.borrow_mut();
-                // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
-                reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
-                state.keyboard_focused_window = None;
-                if let Some(compose_state) = state.compose_state.as_mut() {
-                    compose_state.reset();
-                }
-                state.pre_edit_text.take();
-                state.restore_cursor_after_hide();
-                drop(state);
-                self.reset_ime();
-                window.handle_ime_delete();
+            Event::XinputFocusOut(event) => {
+                self.handle_focus_out(event);
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1748,11 +2009,30 @@ impl X11Client {
         .log_err();
         xcb_flush(&state.xcb_connection);
 
+        if state.supports_present {
+            let event_id = state
+                .xcb_connection
+                .generate_id()
+                .context("X11: Failed to generate Present event ID")?;
+            check_reply(
+                || "Failed to select Present complete events",
+                state.xcb_connection.present_select_input(
+                    event_id,
+                    x_window,
+                    present::EventMask::COMPLETE_NOTIFY,
+                ),
+            )?;
+        }
+
+        let focus_proxy = window.0.state.borrow().focus_proxy;
+        state.focus_proxies.insert(focus_proxy, x_window);
         let window_ref = WindowRef {
             window: window.0.clone(),
-            refresh_state: None,
+            pacing: None,
+            refresh: Refresh::None,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
+            focus: WindowFocus::new(focus_proxy),
         };
 
         state.windows.insert(x_window, window_ref);
@@ -1972,84 +2252,109 @@ impl X11ClientState {
         self.xim_handler = Some(xim_handler);
     }
 
+    fn root(&self) -> xproto::Window {
+        self.xcb_connection.setup().roots[self.x_root_index].root
+    }
+
+    /// Reads the enabled CRTCs of the screen. A failed reading leaves no
+    /// CRTC, so the presentation paces every window.
+    fn read_crtcs(&mut self) {
+        let root = self.root();
+        self.crtcs = crtc::read_crtcs(self.xcb_connection.as_ref(), root)
+            .context("x11: cannot read the CRTCs of the screen, so the completions of Present requests pace every window")
+            .log_err()
+            .unwrap_or_default();
+        log::info!("x11: the CRTCs of the screen are {:?}", self.crtcs);
+    }
+
+    /// Reads what paces the frames of `x_window`: the refresh period of the
+    /// CRTC that holds it, or the presentation when that CRTC reports no
+    /// rate or no CRTC holds it. The rate of a display is never assumed, so
+    /// a window without one follows the vertical blank that the X server
+    /// gives it through Present.
+    fn read_frame_pacing(&self, x_window: xproto::Window) -> FramePacing {
+        match crtc::read_window_frame(self.xcb_connection.as_ref(), x_window, self.root()) {
+            Ok(frame) => crtc::frame_pacing(frame, &self.crtcs),
+            Err(error) => {
+                log::error!(
+                    "x11: cannot read the frame of window {x_window:#x}, so the completions of Present requests pace its frames: {error:#}"
+                );
+                FramePacing::Presentation { crtc: None }
+            }
+        }
+    }
+
+    /// Starts, keeps or ends the source that draws the frames of `x_window`
+    /// for its visibility and the CRTC that holds it.
     fn update_refresh_loop(&mut self, x_window: xproto::Window) {
+        let Some(window_ref) = self.windows.get(&x_window) else {
+            return;
+        };
+        let pacing = window_ref
+            .visibility()
+            .is_visible()
+            .then(|| self.read_frame_pacing(x_window));
         let Some(window_ref) = self.windows.get_mut(&x_window) else {
             return;
         };
-        let is_visible = window_ref.visibility().is_visible();
-        match (is_visible, window_ref.refresh_state.take()) {
-            (false, refresh_state @ Some(RefreshState::Hidden { .. }))
-            | (false, refresh_state @ None)
-            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
-                window_ref.refresh_state = refresh_state;
-            }
-            (
-                false,
-                Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                }),
-            ) => {
-                self.loop_handle.remove(event_loop_token);
-                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
-            }
-            (true, Some(RefreshState::Hidden { refresh_rate })) => {
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
-            }
-            (true, None) => {
-                let Some(screen_resources) = get_reply(
-                    || "Failed to get screen resources",
-                    self.xcb_connection
-                        .randr_get_screen_resources_current(x_window),
-                )
-                .log_err() else {
-                    return;
-                };
-
-                // Ideally this would be re-queried when the window changes screens, but there
-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
-                // updated when screen configurations change.
-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
-                    let crtc_info = self
-                        .xcb_connection
-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                        .ok()?
-                        .reply()
-                        .ok()?;
-
-                    screen_resources
-                        .modes
-                        .iter()
-                        .find(|m| m.id == crtc_info.mode)
-                });
-                let refresh_rate = match mode_info {
-                    Some(mode_info) => mode_refresh_rate(mode_info),
-                    None => {
-                        log::error!(
-                            "Failed to get screen mode info from xrandr, \
-                            defaulting to 60hz refresh rate."
-                        );
-                        Duration::from_micros(1_000_000 / 60)
-                    }
-                };
-
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
-            }
+        if window_ref.pacing == pacing {
+            return;
         }
+        window_ref.pacing = pacing;
+        if let Refresh::Timer(event_loop_token) =
+            std::mem::replace(&mut window_ref.refresh, Refresh::None)
+        {
+            self.loop_handle.remove(event_loop_token);
+        }
+        let refresh = match pacing {
+            None => Refresh::None,
+            Some(FramePacing::Crtc { crtc, period }) => {
+                log::info!(
+                    "x11: window {x_window:#x} paces its frames by CRTC {crtc} every {period:?}"
+                );
+                Refresh::Timer(self.start_refresh_loop(x_window, period))
+            }
+            Some(FramePacing::Presentation { crtc }) => {
+                match crtc {
+                    Some(crtc) => log::info!(
+                        "x11: CRTC {crtc} of window {x_window:#x} reports no refresh rate, so the completions of Present requests pace its frames"
+                    ),
+                    None => log::info!(
+                        "x11: no CRTC holds window {x_window:#x}, so the completions of Present requests pace its frames"
+                    ),
+                }
+                self.request_presentation(x_window)
+            }
+        };
+        if let Some(window_ref) = self.windows.get_mut(&x_window) {
+            window_ref.refresh = refresh;
+        }
+    }
+
+    /// Sends a Present `NotifyMSC` request for the next vertical blank of
+    /// `x_window`, whose completion draws the next frame.
+    fn request_presentation(&mut self, x_window: xproto::Window) -> Refresh {
+        if !self.supports_present {
+            log::error!(
+                "x11: the X server has no Present extension, so no source paces the frames of window {x_window:#x} and it draws only on Expose"
+            );
+            return Refresh::None;
+        }
+        self.present_serial = self.present_serial.wrapping_add(1);
+        let serial = self.present_serial;
+        // With the divisor 1 and the remainder 0, the X server completes the
+        // request at the next MSC after the current one.
+        let sent = self
+            .xcb_connection
+            .present_notify_msc(x_window, serial, 0, 1, 0)
+            .map_err(handle_connection_error)
+            .with_context(|| format!("x11: Present NotifyMSC of window {x_window:#x} failed"))
+            .log_err();
+        if sent.is_none() {
+            return Refresh::None;
+        }
+        xcb_flush(&self.xcb_connection);
+        Refresh::Presentation { serial }
     }
 
     #[must_use]
@@ -2223,19 +2528,6 @@ impl X11ClientState {
         .log_err();
         self.xcb_connection.flush().log_err();
     }
-}
-
-// Adapted from:
-// https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
-pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
-    if mode.dot_clock == 0 || mode.htotal == 0 || mode.vtotal == 0 {
-        return Duration::from_millis(16);
-    }
-
-    let millihertz = mode.dot_clock as u64 * 1_000 / (mode.htotal as u64 * mode.vtotal as u64);
-    let micros = 1_000_000_000 / millihertz;
-    log::info!("Refreshing every {}ms", micros / 1_000);
-    Duration::from_micros(micros)
 }
 
 /// Applies a mapped/obscured change to the refresh loop and reports the

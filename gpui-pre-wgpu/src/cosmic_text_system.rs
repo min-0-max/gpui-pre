@@ -80,14 +80,28 @@ struct FontMatchProperties {
 }
 
 impl FontMatchProperties {
-    fn attributes<'a>(&'a self, font_id: FontId, family_name: &'a str) -> Attrs<'a> {
+    fn attributes<'a>(
+        &'a self,
+        font_id: FontId,
+        family_name: &'a str,
+        letter_spacing: Pixels,
+    ) -> Attrs<'a> {
+        let mut features = self.features.clone();
+        if letter_spacing != Pixels::ZERO {
+            // CSS turns the optional ligatures off when the letter spacing is not zero, so each
+            // letter keeps its own glyph and the spacing falls between them.
+            features
+                .disable(cosmic_text::FeatureTag::STANDARD_LIGATURES)
+                .disable(cosmic_text::FeatureTag::CONTEXTUAL_LIGATURES)
+                .disable(cosmic_text::FeatureTag::DISCRETIONARY_LIGATURES);
+        }
         Attrs::new()
             .metadata(font_id.0)
             .family(Family::Name(family_name))
             .stretch(self.stretch)
             .style(self.style)
             .weight(self.weight)
-            .font_features(self.features.clone())
+            .font_features(features)
     }
 }
 
@@ -271,7 +285,10 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.0.write().layout_line(text, font_size, runs)
+        let mut layout = self.0.write().layout_line(text, font_size, runs);
+        // cosmic-text shapes the line with no letter spacing; the spacing of the runs is added after it.
+        gpui::apply_letter_spacing(&mut layout, text, runs);
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -705,11 +722,17 @@ impl CosmicTextSystemState {
                 continue;
             };
 
-            let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
+            let primary_attrs = properties.attributes(
+                run.font_id,
+                &properties.primary_family_name,
+                run.letter_spacing,
+            );
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
+                .map(|(font_id, family_name)| {
+                    properties.attributes(*font_id, family_name, run.letter_spacing)
+                })
                 .collect();
 
             let spans = if properties.fallback_chain.is_empty() {
@@ -959,6 +982,7 @@ fn clip_font_runs(font_runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontR
             clipped.push(FontRun {
                 len: end - start,
                 font_id: run.font_id,
+                letter_spacing: run.letter_spacing,
             });
         }
     }
@@ -1226,13 +1250,13 @@ mod tests {
         assert!(text_system.all_font_names().is_empty());
 
         text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            "../../assets/fonts/lilex/Lilex-Regular.ttf"
         ))])?;
         assert_eq!(text_system.all_font_names(), ["Lilex"]);
 
         text_system.add_fonts(vec![
             Cow::Borrowed(IBM_PLEX),
-            Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf")),
+            Cow::Borrowed(include_bytes!("../../assets/fonts/lilex/Lilex-Bold.ttf")),
         ])?;
         assert_eq!(text_system.all_font_names(), ["IBM Plex Sans", "Lilex"]);
         Ok(())
@@ -1258,8 +1282,8 @@ mod tests {
     }
 
     const IBM_PLEX: &[u8] =
-        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
-    const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+    const LILEX: &[u8] = include_bytes!("../../assets/fonts/lilex/Lilex-Regular.ttf");
 
     /// Every code point of `Bidi_Class=B`, each of which starts a new bidi
     /// paragraph and so can split one line into mixed-direction paragraphs.
@@ -1367,8 +1391,179 @@ mod tests {
         let runs = [FontRun {
             len: text.len(),
             font_id,
+            letter_spacing: gpui::Pixels::ZERO,
         }];
         Ok(text_system.layout_line(text, gpui::px(14.0), &runs))
+    }
+
+    // F2115: CSS turns the optional ligatures off when the letter spacing is not zero, so every letter
+    // of "office floor" keeps its own glyph and the spacing falls between the letters.
+    #[test]
+    fn letter_spacing_turns_the_optional_ligatures_off() -> Result<()> {
+        let fonts = text_system()?;
+        let font_id = fonts.font_id(&gpui::font("IBM Plex Sans"))?;
+        let text = "office floor";
+        let layout = |letter_spacing: gpui::Pixels| {
+            fonts.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing,
+                }],
+            )
+        };
+        let indices = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let spaced = indices(&layout(gpui::px(1.)));
+        for (index, _) in text.char_indices() {
+            assert!(
+                spaced.contains(&index),
+                "no glyph starts at byte {index} of {text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // F2115: CSS spaces the letters in the order they are drawn, so a right-to-left run gets the
+    // spacing to the right of each glyph on screen as a left-to-right run does: the n-th glyph from
+    // the left moves right by n spacings, whatever the logical order of the letters.
+    #[test]
+    fn letter_spacing_follows_the_visual_order_of_a_right_to_left_run() -> Result<()> {
+        let fonts = text_system()?;
+        let font_id = fonts.font_id(&gpui::font("IBM Plex Sans"))?;
+        let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc";
+        let spacing = gpui::px(2.);
+        let layout = |letter_spacing: gpui::Pixels| {
+            fonts.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing,
+                }],
+            )
+        };
+        let (plain, spaced) = (layout(gpui::Pixels::ZERO), layout(spacing));
+        let positions = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|glyph| (glyph.index, glyph.position.x))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let spaced_positions = positions(&spaced);
+        let mut drawn = positions(&plain)
+            .into_iter()
+            .map(|(index, x)| (x, index))
+            .collect::<Vec<_>>();
+        drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        assert_eq!(drawn.len(), text.chars().count(), "one glyph per letter");
+        for (rank, &(x, index)) in drawn.iter().enumerate() {
+            let expected = x + spacing * rank as f32;
+            let measured = spaced_positions[&index];
+            assert!(
+                (f32::from(measured) - f32::from(expected)).abs() < 0.001,
+                "glyph of byte {index}: {measured:?}, expected {expected:?}"
+            );
+        }
+        let expected_width = plain.width + spacing * text.chars().count() as f32;
+        assert!((f32::from(spaced.width) - f32::from(expected_width)).abs() < 0.001);
+        Ok(())
+    }
+
+    // F2115: the spec sets a section caption with CSS `letter-spacing` (.04em), which page and mygo add
+    // after every character. cosmic-text sets the line with no tracking, and the text system adds the same
+    // spacing: each glyph moves right by the spacing of the clusters before it, the width grows by the
+    // spacing of every cluster, and the ascent and the descent stay as cosmic-text measured them.
+    #[test]
+    fn letter_spacing_matches_css_letter_spacing() -> Result<()> {
+        let fonts = text_system()?;
+        let font_id = fonts.font_id(&gpui::font("IBM Plex Sans"))?;
+        for size in [10., 11., 12., 13.] {
+            let size = gpui::px(size);
+            let spacing = size * 0.04;
+            for text in [
+                "PROJECTS",
+                "Plugins \u{d50c}\u{b7ec}\u{adf8}\u{c778}",
+                "Cafe\u{301} 0123",
+            ] {
+                let layout = |letter_spacing: gpui::Pixels| {
+                    fonts.layout_line(
+                        text,
+                        size,
+                        &[FontRun {
+                            font_id,
+                            len: text.len(),
+                            letter_spacing,
+                        }],
+                    )
+                };
+                let plain = layout(gpui::Pixels::ZERO);
+                let spaced = layout(spacing);
+                // The start of every grapheme cluster: the combining acute joins its letter.
+                let starts = text
+                    .char_indices()
+                    .filter(|&(_, c)| c != '\u{301}')
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                let near = |measured: gpui::Pixels, expected: gpui::Pixels| {
+                    (f32::from(measured) - f32::from(expected)).abs() < 0.001
+                };
+                let expected_width = plain.width + spacing * starts.len() as f32;
+                assert!(
+                    near(spaced.width, expected_width),
+                    "{text:?} at {size:?}: width {:?}, expected {:?}",
+                    spaced.width,
+                    expected_width
+                );
+                assert_eq!(spaced.ascent, plain.ascent, "{text:?} at {size:?}");
+                assert_eq!(spaced.descent, plain.descent, "{text:?} at {size:?}");
+                assert_eq!(spaced.len, plain.len, "{text:?} at {size:?}");
+                let glyphs = |line: &gpui::LineLayout| {
+                    line.runs
+                        .iter()
+                        .flat_map(|run| {
+                            run.glyphs.iter().map(|glyph| (glyph.index, glyph.position))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let (plain_glyphs, spaced_glyphs) = (glyphs(&plain), glyphs(&spaced));
+                assert_eq!(
+                    plain_glyphs.len(),
+                    spaced_glyphs.len(),
+                    "{text:?} at {size:?}"
+                );
+                for (&(index, at), &(spaced_index, spaced_at)) in
+                    plain_glyphs.iter().zip(&spaced_glyphs)
+                {
+                    assert_eq!(index, spaced_index, "{text:?} at {size:?}");
+                    let before = starts
+                        .iter()
+                        .filter(|&&start| start <= index)
+                        .count()
+                        .saturating_sub(1);
+                    let expected_x = at.x + spacing * before as f32;
+                    assert!(
+                        near(spaced_at.x, expected_x),
+                        "{text:?} at {size:?}: glyph of byte {index} at {:?}, expected {:?}",
+                        spaced_at.x,
+                        expected_x
+                    );
+                    assert_eq!(spaced_at.y, at.y, "{text:?} at {size:?}");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1462,6 +1657,7 @@ mod tests {
         let runs = [FontRun {
             len: text.len(),
             font_id,
+            letter_spacing: gpui::Pixels::ZERO,
         }];
 
         let missing_glyphs = text_system
@@ -1591,10 +1787,12 @@ mod tests {
             FontRun {
                 len: "ab\u{001c}\u{05d0}".len(),
                 font_id,
+                letter_spacing: gpui::Pixels::ZERO,
             },
             FontRun {
                 len: "\u{05d1}".len(),
                 font_id,
+                letter_spacing: gpui::Pixels::ZERO,
             },
         ];
         let layout = text_system.layout_line(text, gpui::px(14.0), &runs);
@@ -1692,10 +1890,12 @@ mod tests {
             FontRun {
                 len: 3,
                 font_id: fid(1),
+                letter_spacing: gpui::Pixels::ZERO,
             },
             FontRun {
                 len: 4,
                 font_id: fid(2),
+                letter_spacing: gpui::Pixels::ZERO,
             },
         ];
 
@@ -1705,11 +1905,13 @@ mod tests {
             &[
                 FontRun {
                     len: 1,
-                    font_id: fid(1)
+                    font_id: fid(1),
+                    letter_spacing: gpui::Pixels::ZERO,
                 },
                 FontRun {
                     len: 2,
-                    font_id: fid(2)
+                    font_id: fid(2),
+                    letter_spacing: gpui::Pixels::ZERO,
                 },
             ]
         );
@@ -1717,7 +1919,8 @@ mod tests {
             clip_font_runs(&runs, 3..7).as_slice(),
             &[FontRun {
                 len: 4,
-                font_id: fid(2)
+                font_id: fid(2),
+                letter_spacing: gpui::Pixels::ZERO,
             }]
         );
         assert!(clip_font_runs(&runs, 5..5).is_empty());

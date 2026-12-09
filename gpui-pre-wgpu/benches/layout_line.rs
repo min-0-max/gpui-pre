@@ -3,9 +3,8 @@ use gpui::{FontFallbacks, FontRun, PlatformTextSystem, font, px};
 use gpui_wgpu::CosmicTextSystem;
 use std::borrow::Cow;
 
-const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
-const IBM_PLEX: &[u8] =
-    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const LILEX: &[u8] = include_bytes!("../../assets/fonts/lilex/Lilex-Regular.ttf");
+const IBM_PLEX: &[u8] = include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 
 // ~4 000 chars of typical ASCII code text, as a single display line.
 //
@@ -73,14 +72,17 @@ fn bench_layout_line(c: &mut Criterion) {
     let runs_no_fallback = vec![FontRun {
         len: text.len(),
         font_id: font_id_no_fallback,
+        letter_spacing: gpui::Pixels::ZERO,
     }];
     let runs_with_fallback = vec![FontRun {
         len: text.len(),
         font_id: font_id_with_fallback,
+        letter_spacing: gpui::Pixels::ZERO,
     }];
     let runs_mixed_direction = vec![FontRun {
         len: text_mixed_direction.len(),
         font_id: font_id_no_fallback,
+        letter_spacing: gpui::Pixels::ZERO,
     }];
 
     let mut group = c.benchmark_group("layout_line");

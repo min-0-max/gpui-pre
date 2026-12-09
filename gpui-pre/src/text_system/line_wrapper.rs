@@ -31,6 +31,7 @@ pub struct LineWrapper {
     text_system: Arc<TextSystem>,
     pub(crate) font_id: FontId,
     pub(crate) font_size: Pixels,
+    pub(crate) letter_spacing: Pixels,
     char_widths: CharWidthCache,
     text_buffer: String,
 }
@@ -57,6 +58,7 @@ impl LineWrapper {
     pub(crate) fn new(
         font_id: FontId,
         font_size: Pixels,
+        letter_spacing: Pixels,
         text_system: Arc<TextSystem>,
         char_widths: CharWidthCache,
     ) -> Self {
@@ -64,6 +66,7 @@ impl LineWrapper {
             text_system,
             font_id,
             font_size,
+            letter_spacing,
             char_widths,
             text_buffer: String::new(),
         }
@@ -93,6 +96,7 @@ impl LineWrapper {
             text_system,
             font_id,
             font_size,
+            letter_spacing,
         } = self;
         text.clear();
         for fragment in fragments {
@@ -113,6 +117,7 @@ impl LineWrapper {
             .peekable();
         let mut width_for_char = move |character| {
             width_for_char(char_widths, character, text_system, *font_id, *font_size)
+                + *letter_spacing
         };
         let mut grapheme_index = 0;
         let mut width_before_grapheme = px(0.);
@@ -554,7 +559,7 @@ impl LineWrapper {
             &self.text_system,
             self.font_id,
             self.font_size,
-        )
+        ) + self.letter_spacing
     }
 }
 
@@ -768,6 +773,7 @@ mod tests {
         LineWrapper::new(
             id,
             px(16.),
+            px(0.),
             cx.text_system().clone(),
             CharWidthCache::default(),
         )
