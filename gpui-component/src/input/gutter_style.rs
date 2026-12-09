@@ -102,6 +102,7 @@ impl EditorLineNumberRenderer for GutterStyle {
             background_color: None,
             underline: None,
             strikethrough: None,
+            letter_spacing: body_style.letter_spacing,
         };
         window.text_system().shape_line(
             label,

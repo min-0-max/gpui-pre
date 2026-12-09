@@ -1082,6 +1082,7 @@ fn measure_code_width(
                         background_color: None,
                         underline: None,
                         strikethrough: None,
+                        letter_spacing: Pixels::ZERO,
                     }],
                     None,
                 )
