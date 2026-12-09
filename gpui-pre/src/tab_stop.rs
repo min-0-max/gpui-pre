@@ -17,6 +17,10 @@ pub(crate) struct TabStopMap {
     by_id: FxHashMap<FocusId, usize>,
     nodes: Vec<TabStopNode>,
     sorted: bool,
+    /// While nodes inserted late are ordered at an earlier place: the order key of that
+    /// place, how many were inserted there so far, and how deep the deferrals nest.
+    deferred: Option<(usize, usize)>,
+    defer_depth: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +28,9 @@ pub enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,
+    /// Nodes up to the matching `DeferEnd` go this many operations back in the order.
+    Defer(usize),
+    DeferEnd,
 }
 
 impl TabStopOperation {
@@ -51,12 +58,17 @@ struct TabStopNode {
 
     /// Whether this node is a tab stop
     tab_stop: bool,
+
+    /// Where the node goes among its group: twice its insertion index plus two, or for a
+    /// node inserted while deferred, twice the deferred place plus one, then its rank there.
+    order: (usize, usize),
 }
 
 impl Ord for TabStopNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.path
             .cmp(&other.path)
+            .then(self.order.cmp(&other.order))
             .then(self.node_insertion_index.cmp(&other.node_insertion_index))
     }
 }
@@ -75,11 +87,41 @@ impl TabStopMap {
         path.0.push(focus_handle.tab_index);
         self.by_id.insert(focus_handle.id, self.nodes.len());
         self.sorted = false;
+        let node_insertion_index = self.insertion_history.len() - 1;
+        let order = match self.deferred.as_mut() {
+            Some((key, rank)) => {
+                *rank += 1;
+                (*key, *rank)
+            }
+            None => (2 * node_insertion_index + 2, 0),
+        };
         self.nodes.push(TabStopNode {
-            node_insertion_index: self.insertion_history.len() - 1,
+            node_insertion_index,
             tab_stop: focus_handle.tab_stop,
             path,
+            order,
         });
+    }
+
+    /// Orders the nodes inserted until [`Self::end_defer`] where the history was
+    /// `paint_index` long, after those inserted before it and before those inserted
+    /// since: a sticky element paints after its later siblings but keeps its place.
+    /// Nested deferrals keep the outermost place.
+    pub fn begin_defer(&mut self, paint_index: usize) {
+        let back = self.insertion_history.len().saturating_sub(paint_index);
+        self.insertion_history.push(TabStopOperation::Defer(back));
+        if self.defer_depth == 0 {
+            self.deferred = Some((2 * paint_index + 1, 0));
+        }
+        self.defer_depth += 1;
+    }
+
+    pub fn end_defer(&mut self) {
+        self.insertion_history.push(TabStopOperation::DeferEnd);
+        self.defer_depth = self.defer_depth.saturating_sub(1);
+        if self.defer_depth == 0 {
+            self.deferred = None;
+        }
     }
 
     pub fn begin_group(&mut self, tab_index: isize) {
@@ -99,6 +141,8 @@ impl TabStopMap {
         self.by_id.clear();
         self.nodes.clear();
         self.sorted = false;
+        self.deferred = None;
+        self.defer_depth = 0;
     }
 
     pub fn next(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
@@ -156,6 +200,10 @@ impl TabStopMap {
                 TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
                 TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
                 TabStopOperation::GroupEnd => self.end_group(),
+                TabStopOperation::Defer(back) => {
+                    self.begin_defer(self.insertion_history.len().saturating_sub(*back))
+                }
+                TabStopOperation::DeferEnd => self.end_defer(),
             }
         }
     }

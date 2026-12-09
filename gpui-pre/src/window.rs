@@ -1058,6 +1058,10 @@ pub(crate) struct Frame {
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
+    /// Blocks of `hitboxes` that hit tests take as if inserted later: those of sticky
+    /// elements, which draw over the siblings after them but stay in place in `hitboxes`,
+    /// the dispatch tree and the tab order. In insertion order, innermost first.
+    pub(crate) hitbox_lifts: Vec<HitboxLift>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
@@ -1114,6 +1118,7 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
+            hitbox_lifts: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
@@ -1144,6 +1149,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.hitboxes.clear();
+        self.hitbox_lifts.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
@@ -1177,10 +1183,35 @@ impl Frame {
             .into_inner()
     }
 
+    /// The hitboxes from topmost to bottommost: inserted last first, with the lifted
+    /// blocks moved over the hitboxes they draw over.
+    fn hitboxes_top_down(&self) -> impl Iterator<Item = &Hitbox> {
+        let order = (!self.hitbox_lifts.is_empty()).then(|| {
+            let mut order = (0..self.hitboxes.len()).collect::<Vec<_>>();
+            for lift in &self.hitbox_lifts {
+                if let Some(block) = order.get_mut(lift.start..lift.start + lift.len + lift.skip) {
+                    block.rotate_left(lift.len);
+                }
+            }
+            order
+        });
+        let (plain, lifted) = match order {
+            Some(order) => (
+                None,
+                Some(order.into_iter().rev().map(|ix| &self.hitboxes[ix])),
+            ),
+            None => (Some(self.hitboxes.iter().rev()), None),
+        };
+        plain
+            .into_iter()
+            .flatten()
+            .chain(lifted.into_iter().flatten())
+    }
+
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in self.hitboxes.iter().rev() {
+        for hitbox in self.hitboxes_top_down() {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if bounds.contains(&position) {
                 hit_test.ids.push(hitbox.id);
@@ -4453,6 +4484,21 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        let hitboxes = range.start.hitboxes_index..range.end.hitboxes_index;
+        let moved_to = self.next_frame.hitboxes.len();
+        self.next_frame.hitbox_lifts.extend(
+            self.rendered_frame
+                .hitbox_lifts
+                .iter()
+                .filter(|lift| {
+                    hitboxes.contains(&lift.start)
+                        && lift.start + lift.len + lift.skip <= hitboxes.end
+                })
+                .map(|lift| HitboxLift {
+                    start: lift.start - hitboxes.start + moved_to,
+                    ..*lift
+                }),
+        );
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -11450,6 +11496,14 @@ mod inspector_tests {
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
     }
+}
+
+/// Hitboxes `start..start + len` that hit tests take after the `skip` that follow them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HitboxLift {
+    pub start: usize,
+    pub len: usize,
+    pub skip: usize,
 }
 
 /// A view sticky elements stick in: the padding box of an element scrolling on `axes`.

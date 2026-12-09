@@ -2169,34 +2169,43 @@ impl Element for Div {
                 window.with_image_cache(image_cache, |window| {
                     window.with_sticky_view(sticky_view, |window| {
                         window.with_element_offset(scroll_offset, |window| {
+                            // Children prepaint in place, so the dispatch tree and the
+                            // accessibility tree keep their order; a sticky child's hitboxes
+                            // are then lifted over those of the siblings after it.
+                            let mut lifted: SmallVec<[(usize, usize); 1]> = SmallVec::new();
+                            let mut prepaint_child =
+                                |idx: usize,
+                                 child: &mut AnyElement,
+                                 window: &mut Window,
+                                 cx: &mut App| {
+                                    let start = window.next_frame.hitboxes.len();
+                                    child.prepaint(window, cx);
+                                    if sticky_children.contains(&idx) {
+                                        lifted.push((start, window.next_frame.hitboxes.len()));
+                                    }
+                                };
                             if let Some(order_fn) = &self.prepaint_order_fn {
                                 let order = order_fn(window, cx);
-                                for &idx in &order {
-                                    if sticky_children.contains(&idx) {
-                                        continue;
-                                    }
+                                for idx in order {
                                     if let Some(child) = self.children.get_mut(idx) {
-                                        child.prepaint(window, cx);
-                                    }
-                                }
-                                for &idx in &order {
-                                    if !sticky_children.contains(&idx) {
-                                        continue;
-                                    }
-                                    if let Some(child) = self.children.get_mut(idx) {
-                                        child.prepaint(window, cx);
+                                        prepaint_child(idx, child, window, cx);
                                     }
                                 }
                             } else {
                                 for (idx, child) in self.children.iter_mut().enumerate() {
-                                    if !sticky_children.contains(&idx) {
-                                        child.prepaint(window, cx);
-                                    }
+                                    prepaint_child(idx, child, window, cx);
                                 }
-                                for &idx in sticky_children {
-                                    if let Some(child) = self.children.get_mut(idx) {
-                                        child.prepaint(window, cx);
-                                    }
+                            }
+                            let end = window.next_frame.hitboxes.len();
+                            for (start, stop) in lifted {
+                                if stop > start && end > stop {
+                                    window.next_frame.hitbox_lifts.push(
+                                        crate::window::HitboxLift {
+                                            start,
+                                            len: stop - start,
+                                            skip: end - stop,
+                                        },
+                                    );
                                 }
                             }
                         })
@@ -2242,15 +2251,22 @@ impl Element for Div {
                         return;
                     }
 
+                    // Sticky children paint after their siblings, so they draw over
+                    // them, but take their focus handles in their place in the tab order.
                     let sticky_children = &request_layout.sticky_children;
+                    let mut places: SmallVec<[usize; 1]> = SmallVec::new();
                     for (idx, child) in self.children.iter_mut().enumerate() {
-                        if !sticky_children.contains(&idx) {
+                        if sticky_children.contains(&idx) {
+                            places.push(window.next_frame.tab_stops.paint_index());
+                        } else {
                             child.paint(window, cx);
                         }
                     }
-                    for &idx in sticky_children {
+                    for (&idx, place) in sticky_children.iter().zip(places) {
                         if let Some(child) = self.children.get_mut(idx) {
+                            window.next_frame.tab_stops.begin_defer(place);
                             child.paint(window, cx);
+                            window.next_frame.tab_stops.end_defer();
                         }
                     }
                 },
