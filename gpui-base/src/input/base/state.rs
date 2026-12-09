@@ -740,11 +740,6 @@ impl InputPresentation {
         self.readonly
     }
 
-    /// Returns true when the input draws its disabled dim: it is disabled and its caller left the dim on.
-    pub fn dims_disabled(&self) -> bool {
-        self.disabled && self.disabled_dim
-    }
-
     /// Returns true if the user is allowed to change the text.
     ///
     /// See also: [`InputBaseState::is_editable`].
@@ -1559,6 +1554,11 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.search_session.replace_mode = false;
         }
         cx.notify();
+    }
+
+    /// Returns true when the input draws its disabled dim: it is disabled and its caller left the dim on.
+    pub fn dims_disabled(&self) -> bool {
+        self.disabled && self.disabled_dim
     }
 
     /// Returns true if the user is allowed to change the text.
@@ -5853,7 +5853,7 @@ mod tests {
             assert!(state.dims_disabled(), "a disabled input dims by default");
             state.set_disabled_dim(false, cx);
             assert!(!state.dims_disabled(), "a caller whose box dims switches the dim off");
-            assert!(state.is_disabled(), "the switch keeps the input disabled");
+            assert!(state.disabled, "the switch keeps the input disabled");
             state.set_disabled_dim(true, cx);
             assert!(state.dims_disabled(), "the switch turns the dim back on");
         });
