@@ -1254,6 +1254,9 @@ pub struct Window {
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
+    /// The padding boxes of the elements scrolling around the one in prepaint, innermost
+    /// last, which sticky elements stick in.
+    pub(crate) sticky_views: Vec<StickyView>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2457,6 +2460,7 @@ impl Window {
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
+            sticky_views: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -4631,6 +4635,95 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// Runs `f` with `view` as the innermost scroll view sticky elements stick in.
+    pub(crate) fn with_sticky_view<R>(
+        &mut self,
+        view: Option<StickyView>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(view) = view else {
+            return f(self);
+        };
+        self.sticky_views.push(view);
+        let result = f(self);
+        self.sticky_views.pop();
+        result
+    }
+
+    /// How far a [`crate::Position::Sticky`] element moves from where layout put it, as
+    /// CSS's `position: sticky` says: held inside the nearest view scrolling on each axis
+    /// (or the window), its insets in from that view's edges, and no further than its
+    /// parent's content box. Zero for any other element.
+    pub(crate) fn sticky_shift(&mut self, layout_id: LayoutId) -> Point<Pixels> {
+        let scale_factor = self.scale_factor();
+        let Some(sticky) = self
+            .layout_engine
+            .as_mut()
+            .unwrap()
+            .sticky_box(layout_id, scale_factor)
+        else {
+            return Point::default();
+        };
+        let offset = self.pixel_snap_point(self.element_offset());
+        let element = Bounds {
+            origin: sticky.bounds.origin + offset,
+            size: sticky.bounds.size,
+        };
+        let containing = Bounds {
+            origin: sticky.containing.origin + offset,
+            size: sticky.containing.size,
+        };
+        let viewport = Bounds {
+            origin: Point::default(),
+            size: self.viewport_size,
+        };
+        let view_x = self
+            .sticky_views
+            .iter()
+            .rev()
+            .find(|view| view.axes.x)
+            .map_or(viewport, |view| view.bounds);
+        let view_y = self
+            .sticky_views
+            .iter()
+            .rev()
+            .find(|view| view.axes.y)
+            .map_or(viewport, |view| view.bounds);
+        let rem_size = sticky.rem_size;
+        let resolve = |inset: crate::Length, base: Pixels| match inset {
+            crate::Length::Definite(length) => {
+                Some(length.to_pixels(crate::AbsoluteLength::Pixels(base), rem_size))
+            }
+            crate::Length::Auto => None,
+        };
+        let unbounded = (px(f32::NEG_INFINITY), px(f32::INFINITY));
+        let (start_y, end_y) = if sticky.parent_scrolls.y {
+            unbounded
+        } else {
+            (containing.top(), containing.bottom())
+        };
+        let (start_x, end_x) = if sticky.parent_scrolls.x {
+            unbounded
+        } else {
+            (containing.left(), containing.right())
+        };
+        let y = stick(
+            (element.top(), element.bottom()),
+            (sticky.margin.top, sticky.margin.bottom),
+            (start_y, end_y),
+            resolve(sticky.inset.top, view_y.size.height).map(|top| view_y.top() + top),
+            resolve(sticky.inset.bottom, view_y.size.height).map(|bottom| view_y.bottom() - bottom),
+        );
+        let x = stick(
+            (element.left(), element.right()),
+            (sticky.margin.left, sticky.margin.right),
+            (start_x, end_x),
+            resolve(sticky.inset.left, view_x.size.width).map(|left| view_x.left() + left),
+            resolve(sticky.inset.right, view_x.size.width).map(|right| view_x.right() - right),
+        );
+        Point { x, y }
     }
 
     /// Updates the global element offset relative to the current offset. This is used to implement
@@ -11355,4 +11448,38 @@ mod inspector_tests {
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
     }
+}
+
+/// A view sticky elements stick in: the padding box of an element scrolling on `axes`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StickyView {
+    pub bounds: Bounds<Pixels>,
+    pub axes: Point<bool>,
+}
+
+/// How far a box spanning `span` along an axis, with `margins`, moves to stay after `from`
+/// and before `to` (when given) within its containing block `block`. Where both cannot hold,
+/// `from` wins. Its margins count only as far as they fit in the containing block.
+fn stick(
+    span: (Pixels, Pixels),
+    margins: (Pixels, Pixels),
+    block: (Pixels, Pixels),
+    from: Option<Pixels>,
+    to: Option<Pixels>,
+) -> Pixels {
+    let (block_start, block_end) = block;
+    let start = span.0 - margins.0.min((span.0 - block_start).max(px(0.)));
+    let end = span.1 + margins.1.min((block_end - span.1).max(px(0.)));
+    let mut shift = px(0.);
+    if let Some(to) = to {
+        if end + shift > to {
+            shift = (to - end).max(shift.min(block_start - start));
+        }
+    }
+    if let Some(from) = from {
+        if start + shift < from {
+            shift = (from - start).min(shift.max(block_end - end));
+        }
+    }
+    shift
 }

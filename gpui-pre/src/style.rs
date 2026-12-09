@@ -1249,6 +1249,12 @@ pub enum Position {
     ///
     /// WARNING: to opt-out of layouting entirely, you must use [`Display::None`] instead on your [`Style`] object.
     Absolute,
+    /// The item takes its room in the flow as [`Position::Relative`] does, and is then held
+    /// inside the nearest element scrolling on each axis (or the window), as CSS's
+    /// `position: sticky`: the insets say how far in from that view's padding box it stays,
+    /// and an `auto` inset holds no side. It moves no further than its parent's content box,
+    /// so the parent leaving the view takes it along.
+    Sticky,
 }
 
 impl From<AlignItems> for taffy::style::AlignItems {
@@ -1329,6 +1335,8 @@ impl From<Position> for taffy::style::Position {
         match value {
             Position::Relative => Self::Relative,
             Position::Absolute => Self::Absolute,
+            // Laid out in flow; the insets apply at prepaint (`Window::sticky_shift`).
+            Position::Sticky => Self::Relative,
         }
     }
 }

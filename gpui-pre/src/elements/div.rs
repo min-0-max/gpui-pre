@@ -2127,20 +2127,42 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                // An element scrolling on an axis is the view its sticky descendants
+                // stick in on that axis: its padding box.
+                let axes = Point {
+                    x: style.overflow.x == Overflow::Scroll,
+                    y: style.overflow.y == Overflow::Scroll,
+                };
+                let sticky_view = (axes.x || axes.y).then(|| {
+                    let border = style.border_widths.to_pixels(window.rem_size());
+                    crate::window::StickyView {
+                        bounds: Bounds {
+                            origin: bounds.origin + point(border.left, border.top),
+                            size: size(
+                                (bounds.size.width - border.left - border.right).max(px(0.)),
+                                (bounds.size.height - border.top - border.bottom).max(px(0.)),
+                            ),
+                        },
+                        axes,
+                    }
+                });
+
                 window.with_image_cache(image_cache, |window| {
-                    window.with_element_offset(scroll_offset, |window| {
-                        if let Some(order_fn) = &self.prepaint_order_fn {
-                            let order = order_fn(window, cx);
-                            for idx in order {
-                                if let Some(child) = self.children.get_mut(idx) {
+                    window.with_sticky_view(sticky_view, |window| {
+                        window.with_element_offset(scroll_offset, |window| {
+                            if let Some(order_fn) = &self.prepaint_order_fn {
+                                let order = order_fn(window, cx);
+                                for idx in order {
+                                    if let Some(child) = self.children.get_mut(idx) {
+                                        child.prepaint(window, cx);
+                                    }
+                                }
+                            } else {
+                                for child in &mut self.children {
                                     child.prepaint(window, cx);
                                 }
                             }
-                        } else {
-                            for child in &mut self.children {
-                                child.prepaint(window, cx);
-                            }
-                        }
+                        })
                     });
 
                     if let Some(listener) = self.prepaint_listener.as_ref() {
