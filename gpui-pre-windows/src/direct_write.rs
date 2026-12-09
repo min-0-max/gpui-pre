@@ -29,6 +29,9 @@ struct FontInfo {
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
     features: IDWriteTypography,
+    /// The features of a run with a letter spacing: CSS turns the optional ligatures off when the
+    /// letter spacing is not zero, so liga, clig and dlig are off here.
+    spaced_features: IDWriteTypography,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
 }
@@ -392,6 +395,10 @@ impl DirectWriteState {
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
                 let direct_write_features =
                     unsafe { Self::generate_font_features(factory, features).log_err()? };
+                let spaced_features = unsafe {
+                    Self::generate_font_features(factory, &without_optional_ligatures(features))
+                        .log_err()?
+                };
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
                     Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
                         .log_err()
@@ -401,6 +408,7 @@ impl DirectWriteState {
                     font_family_h: font_family_h.clone(),
                     font_face,
                     features: direct_write_features,
+                    spaced_features,
                     fallbacks,
                     font_collection: collection.clone(),
                 };
@@ -534,7 +542,7 @@ impl DirectWriteState {
                     startPosition: utf16_offset,
                     length: current_text_utf16_length,
                 };
-                layout.SetTypography(&font_info.features, text_range)?;
+                layout.SetTypography(font_info.typography(first_run), text_range)?;
                 utf16_offset += current_text_utf16_length;
 
                 layout
@@ -572,7 +580,7 @@ impl DirectWriteState {
                 text_layout.SetFontSize(font_size, text_range)?;
                 text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
                 text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
-                text_layout.SetTypography(&font_info.features, text_range)?;
+                text_layout.SetTypography(font_info.typography(run), text_range)?;
 
                 break_ligatures = !break_ligatures;
             }
@@ -1629,6 +1637,31 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
     })
 }
 
+impl FontInfo {
+    /// The typography of a run: a run with a letter spacing shapes without optional ligatures.
+    fn typography(&self, run: &FontRun) -> &IDWriteTypography {
+        if run.letter_spacing == Pixels::ZERO {
+            &self.features
+        } else {
+            &self.spaced_features
+        }
+    }
+}
+
+/// The features with the optional ligatures (liga, clig, dlig) off, as CSS shapes text whose
+/// letter spacing is not zero.
+fn without_optional_ligatures(features: &FontFeatures) -> FontFeatures {
+    const OPTIONAL_LIGATURES: [&str; 3] = ["liga", "clig", "dlig"];
+    let mut list: Vec<(String, u32)> = features
+        .tag_value_list()
+        .iter()
+        .filter(|(tag, _)| !OPTIONAL_LIGATURES.contains(&tag.as_str()))
+        .cloned()
+        .collect();
+    list.extend(OPTIONAL_LIGATURES.map(|tag| (tag.to_string(), 0)));
+    FontFeatures(std::sync::Arc::new(list))
+}
+
 // https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ne-dwrite-dwrite_font_feature_tag
 fn apply_font_features(
     direct_write_features: &IDWriteTypography,
@@ -1810,6 +1843,97 @@ mod tests {
     };
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+
+    // F2115: CSS turns the optional ligatures off when the letter spacing is not zero, so every letter
+    // of "office floor" keeps its own glyph and the spacing falls between the letters.
+    #[test]
+    fn letter_spacing_turns_the_optional_ligatures_off() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let text = "office floor";
+        let layout = |letter_spacing: gpui::Pixels| {
+            fonts.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing,
+                }],
+            )
+        };
+        let indices = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let spaced = indices(&layout(gpui::px(1.)));
+        for (index, _) in text.char_indices() {
+            assert!(
+                spaced.contains(&index),
+                "no glyph starts at byte {index} of {text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // F2115: CSS spaces the letters in the order they are drawn, so a right-to-left run gets the
+    // spacing to the right of each glyph on screen as a left-to-right run does: the n-th glyph from
+    // the left moves right by n spacings, whatever the logical order of the letters.
+    #[test]
+    fn letter_spacing_follows_the_visual_order_of_a_right_to_left_run() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc";
+        let spacing = gpui::px(2.);
+        let layout = |letter_spacing: gpui::Pixels| {
+            fonts.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing,
+                }],
+            )
+        };
+        let (plain, spaced) = (layout(gpui::Pixels::ZERO), layout(spacing));
+        let positions = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|glyph| (glyph.index, glyph.position.x))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let spaced_positions = positions(&spaced);
+        let mut drawn = positions(&plain)
+            .into_iter()
+            .map(|(index, x)| (x, index))
+            .collect::<Vec<_>>();
+        drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        assert_eq!(drawn.len(), text.chars().count(), "one glyph per letter");
+        for (rank, &(x, index)) in drawn.iter().enumerate() {
+            let expected = x + spacing * rank as f32;
+            let measured = spaced_positions[&index];
+            assert!(
+                (f32::from(measured) - f32::from(expected)).abs() < 0.001,
+                "glyph of byte {index}: {measured:?}, expected {expected:?}"
+            );
+        }
+        let expected_width = plain.width + spacing * text.chars().count() as f32;
+        assert!((f32::from(spaced.width) - f32::from(expected_width)).abs() < 0.001);
+        Ok(())
+    }
 
     // F2115: the spec sets a section caption with CSS `letter-spacing` (.04em), which page and mygo add
     // after every character. DirectWrite sets the line with no tracking, and the text system adds the same

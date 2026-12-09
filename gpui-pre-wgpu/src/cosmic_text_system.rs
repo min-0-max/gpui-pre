@@ -80,14 +80,28 @@ struct FontMatchProperties {
 }
 
 impl FontMatchProperties {
-    fn attributes<'a>(&'a self, font_id: FontId, family_name: &'a str) -> Attrs<'a> {
+    fn attributes<'a>(
+        &'a self,
+        font_id: FontId,
+        family_name: &'a str,
+        letter_spacing: Pixels,
+    ) -> Attrs<'a> {
+        let mut features = self.features.clone();
+        if letter_spacing != Pixels::ZERO {
+            // CSS turns the optional ligatures off when the letter spacing is not zero, so each
+            // letter keeps its own glyph and the spacing falls between them.
+            features
+                .disable(cosmic_text::FeatureTag::STANDARD_LIGATURES)
+                .disable(cosmic_text::FeatureTag::CONTEXTUAL_LIGATURES)
+                .disable(cosmic_text::FeatureTag::DISCRETIONARY_LIGATURES);
+        }
         Attrs::new()
             .metadata(font_id.0)
             .family(Family::Name(family_name))
             .stretch(self.stretch)
             .style(self.style)
             .weight(self.weight)
-            .font_features(self.features.clone())
+            .font_features(features)
     }
 }
 
@@ -708,11 +722,17 @@ impl CosmicTextSystemState {
                 continue;
             };
 
-            let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
+            let primary_attrs = properties.attributes(
+                run.font_id,
+                &properties.primary_family_name,
+                run.letter_spacing,
+            );
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
+                .map(|(font_id, family_name)| {
+                    properties.attributes(*font_id, family_name, run.letter_spacing)
+                })
                 .collect();
 
             let spans = if properties.fallback_chain.is_empty() {
@@ -1374,6 +1394,91 @@ mod tests {
             letter_spacing: gpui::Pixels::ZERO,
         }];
         Ok(text_system.layout_line(text, gpui::px(14.0), &runs))
+    }
+
+    // F2115: CSS turns the optional ligatures off when the letter spacing is not zero, so every letter
+    // of "office floor" keeps its own glyph and the spacing falls between the letters.
+    #[test]
+    fn letter_spacing_turns_the_optional_ligatures_off() -> Result<()> {
+        let fonts = text_system()?;
+        let font_id = fonts.font_id(&gpui::font("IBM Plex Sans"))?;
+        let text = "office floor";
+        let layout = |letter_spacing: gpui::Pixels| {
+            fonts.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing,
+                }],
+            )
+        };
+        let indices = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let spaced = indices(&layout(gpui::px(1.)));
+        for (index, _) in text.char_indices() {
+            assert!(
+                spaced.contains(&index),
+                "no glyph starts at byte {index} of {text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // F2115: CSS spaces the letters in the order they are drawn, so a right-to-left run gets the
+    // spacing to the right of each glyph on screen as a left-to-right run does: the n-th glyph from
+    // the left moves right by n spacings, whatever the logical order of the letters.
+    #[test]
+    fn letter_spacing_follows_the_visual_order_of_a_right_to_left_run() -> Result<()> {
+        let fonts = text_system()?;
+        let font_id = fonts.font_id(&gpui::font("IBM Plex Sans"))?;
+        let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc";
+        let spacing = gpui::px(2.);
+        let layout = |letter_spacing: gpui::Pixels| {
+            fonts.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing,
+                }],
+            )
+        };
+        let (plain, spaced) = (layout(gpui::Pixels::ZERO), layout(spacing));
+        let positions = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|glyph| (glyph.index, glyph.position.x))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let spaced_positions = positions(&spaced);
+        let mut drawn = positions(&plain)
+            .into_iter()
+            .map(|(index, x)| (x, index))
+            .collect::<Vec<_>>();
+        drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        assert_eq!(drawn.len(), text.chars().count(), "one glyph per letter");
+        for (rank, &(x, index)) in drawn.iter().enumerate() {
+            let expected = x + spacing * rank as f32;
+            let measured = spaced_positions[&index];
+            assert!(
+                (f32::from(measured) - f32::from(expected)).abs() < 0.001,
+                "glyph of byte {index}: {measured:?}, expected {expected:?}"
+            );
+        }
+        let expected_width = plain.width + spacing * text.chars().count() as f32;
+        assert!((f32::from(spaced.width) - f32::from(expected_width)).abs() < 0.001);
+        Ok(())
     }
 
     // F2115: the spec sets a section caption with CSS `letter-spacing` (.04em), which page and mygo add

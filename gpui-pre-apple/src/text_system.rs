@@ -21,7 +21,7 @@ use core_text::{
         kCTFontWidthTrait,
     },
     line::CTLine,
-    string_attributes::kCTFontAttributeName,
+    string_attributes::{kCTFontAttributeName, kCTLigatureAttributeName},
 };
 use font_kit::{
     font::Font as FontKitFont,
@@ -584,6 +584,17 @@ impl AppleTextSystemState {
                         &font.native_font().clone_with_font_size(font_size.into()),
                     );
                 }
+                if run.letter_spacing != Pixels::ZERO {
+                    // CSS turns the optional ligatures off when the letter spacing is not zero;
+                    // a ligature level of 0 keeps only the ligatures the script requires.
+                    unsafe {
+                        string.set_attribute(
+                            cf_range,
+                            kCTLigatureAttributeName,
+                            &CFNumber::from(0i32),
+                        );
+                    }
+                }
                 if length > 0 {
                     break_ligature = !break_ligature;
                 }
@@ -789,6 +800,93 @@ mod tests {
         FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, PlatformTextSystem, font, px,
     };
     use std::sync::Arc;
+
+    // F2115: CSS turns the optional ligatures off when the letter spacing is not zero, so every letter
+    // of "office floor" keeps its own glyph and the spacing falls between the letters.
+    #[test]
+    fn letter_spacing_turns_the_optional_ligatures_off() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let text = "office floor";
+        let layout = |letter_spacing: gpui::Pixels| {
+            fonts.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing,
+                }],
+            )
+        };
+        let indices = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert!(
+            indices(&layout(gpui::Pixels::ZERO)).len() < text.chars().count(),
+            "Helvetica sets the fi and fl ligatures with no letter spacing"
+        );
+        let spaced = indices(&layout(gpui::px(1.)));
+        for (index, _) in text.char_indices() {
+            assert!(
+                spaced.contains(&index),
+                "no glyph starts at byte {index} of {text:?}"
+            );
+        }
+    }
+
+    // F2115: CSS spaces the letters in the order they are drawn, so a right-to-left run gets the
+    // spacing to the right of each glyph on screen as a left-to-right run does: the n-th glyph from
+    // the left moves right by n spacings, whatever the logical order of the letters.
+    #[test]
+    fn letter_spacing_follows_the_visual_order_of_a_right_to_left_run() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc";
+        let spacing = gpui::px(2.);
+        let layout = |letter_spacing: gpui::Pixels| {
+            fonts.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                    letter_spacing,
+                }],
+            )
+        };
+        let (plain, spaced) = (layout(gpui::Pixels::ZERO), layout(spacing));
+        let positions = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|glyph| (glyph.index, glyph.position.x))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let spaced_positions = positions(&spaced);
+        let mut drawn = positions(&plain)
+            .into_iter()
+            .map(|(index, x)| (x, index))
+            .collect::<Vec<_>>();
+        drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        assert_eq!(drawn.len(), text.chars().count(), "one glyph per letter");
+        for (rank, &(x, index)) in drawn.iter().enumerate() {
+            let expected = x + spacing * rank as f32;
+            let measured = spaced_positions[&index];
+            assert!(
+                (f32::from(measured) - f32::from(expected)).abs() < 0.001,
+                "glyph of byte {index}: {measured:?}, expected {expected:?}"
+            );
+        }
+        let expected_width = plain.width + spacing * text.chars().count() as f32;
+        assert!((f32::from(spaced.width) - f32::from(expected_width)).abs() < 0.001);
+    }
 
     // F2115: the spec sets a section caption with CSS `letter-spacing` (.04em), which page and mygo add
     // after every character. CoreText sets the line with no tracking, and the text system adds the same
