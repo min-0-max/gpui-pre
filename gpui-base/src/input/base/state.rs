@@ -524,6 +524,8 @@ pub struct InputBaseState<M: InputModeKind> {
     /// The selection a long press made, with its handles and edit menu.
     pub(super) touch_selection: super::touch::TouchSelection,
     pub(crate) disabled: bool,
+    /// Whether a disabled input draws its text, its placeholder and its background at half their alpha.
+    pub(crate) disabled_dim: bool,
     pub(crate) readonly: bool,
     pub(crate) text_align: TextAlign,
     pub(super) masked: bool,
@@ -736,6 +738,11 @@ impl InputPresentation {
 
     pub fn is_readonly(&self) -> bool {
         self.readonly
+    }
+
+    /// Returns true when the input draws its disabled dim: it is disabled and its caller left the dim on.
+    pub fn dims_disabled(&self) -> bool {
+        self.disabled && self.disabled_dim
     }
 
     /// Returns true if the user is allowed to change the text.
@@ -1059,6 +1066,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             selecting: false,
             touch_selection: Default::default(),
             disabled: false,
+            disabled_dim: true,
             readonly: false,
             text_align: TextAlign::Left,
             masked: false,
@@ -1513,6 +1521,16 @@ impl<M: InputModeKind> InputBaseState<M> {
             M::hide_context_menu(self, cx);
             M::clear_inline_completion(self, cx);
         }
+        cx.notify();
+    }
+
+    /// Set whether a disabled input draws its text, its placeholder and its background at half their alpha
+    /// (on by default). A caller whose box already dims a disabled input switches it off, so the input dims once.
+    pub fn set_disabled_dim(&mut self, dim: bool, cx: &mut Context<Self>) {
+        if self.disabled_dim == dim {
+            return;
+        }
+        self.disabled_dim = dim;
         cx.notify();
     }
 
