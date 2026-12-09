@@ -5862,4 +5862,66 @@ mod tests {
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
     }
+
+    struct StickySections {
+        scroll_handle: ScrollHandle,
+        header_tops: Rc<RefCell<[Pixels; 2]>>,
+    }
+
+    impl Render for StickySections {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let section = |index: usize, height: Pixels, tops: Rc<RefCell<[Pixels; 2]>>| {
+                div().w_full().h(height).child(
+                    div().w_full().h(px(10.)).sticky().top_0().child(
+                        canvas(
+                            move |bounds, _, _| tops.borrow_mut()[index] = bounds.origin.y,
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    ),
+                )
+            };
+            div().size_full().child(
+                div()
+                    .id("view")
+                    .w(px(100.))
+                    .h(px(50.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(section(0, px(40.), self.header_tops.clone()))
+                    .child(section(1, px(100.), self.header_tops.clone())),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn sticky_header_sticks_to_the_scroll_view_within_its_section(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let header_tops = Rc::new(RefCell::new([px(0.); 2]));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let header_tops = header_tops.clone();
+                move |_, _| StickySections {
+                    scroll_handle,
+                    header_tops,
+                }
+            })
+            .into();
+        let mut draw_at = |y: f32| {
+            scroll_handle.set_offset(point(px(0.), px(-y)));
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            *header_tops.borrow()
+        };
+
+        // Not scrolled: both headers where the flow puts them.
+        assert_eq!(draw_at(0.), [px(0.), px(40.)]);
+        // Section 0 spans -20..20: its header holds the view's top.
+        assert_eq!(draw_at(20.), [px(0.), px(20.)]);
+        // Section 0 spans -35..5: its header leaves with the section's end.
+        assert_eq!(draw_at(35.), [px(-5.), px(5.)]);
+        // Section 1 spans -20..80: its header holds the top, section 0's is gone.
+        assert_eq!(draw_at(60.), [px(-30.), px(0.)]);
+    }
 }
