@@ -5946,4 +5946,194 @@ mod tests {
         // Section 1 spans -20..80: its header holds the top, section 0's is gone.
         assert_eq!(draw_at(60.), [px(-30.), px(0.)]);
     }
+
+    struct StickyOverRows {
+        scroll_handle: ScrollHandle,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for StickyOverRows {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let part = |name: &'static str, events: Rc<RefCell<Vec<&'static str>>>| {
+                let painted = events.clone();
+                div()
+                    .w_full()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        events.borrow_mut().push(name)
+                    })
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, _, _| painted.borrow_mut().push(name),
+                        )
+                        .size_full(),
+                    )
+            };
+            div().size_full().child(
+                div()
+                    .id("view")
+                    .w(px(100.))
+                    .h(px(50.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(100.))
+                            .child(
+                                part("header", self.events.clone())
+                                    .h(px(10.))
+                                    .sticky()
+                                    .top_0(),
+                            )
+                            .child(part("row", self.events.clone()).h(px(90.))),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn sticky_element_paints_and_takes_the_pointer_over_later_siblings(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let events = events.clone();
+                move |_, _| StickyOverRows {
+                    scroll_handle,
+                    events,
+                }
+            })
+            .into();
+        scroll_handle.set_offset(point(px(0.), px(-20.)));
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        // The header holds 0..10 and the row, after it in the flow, spans -10..80.
+        assert_eq!(*events.borrow(), ["row", "header"]);
+
+        events.borrow_mut().clear();
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(5.), px(5.)),
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(*events.borrow(), ["header"]);
+    }
+
+    struct StickyInPaddedView {
+        top: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for StickyInPaddedView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let top = self.top.clone();
+            div().size_full().child(
+                div()
+                    .id("view")
+                    .w(px(100.))
+                    .h(px(50.))
+                    .py(px(20.))
+                    .overflow_y_scroll()
+                    .child(
+                        div().w_full().h(px(10.)).sticky().bottom(px(40.)).child(
+                            canvas(
+                                move |bounds, _, _| top.set(bounds.origin.y),
+                                |_, _, _, _| {},
+                            )
+                            .size_full(),
+                        ),
+                    )
+                    .child(div().w_full().h(px(100.))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn sticky_child_of_the_scroll_view_stays_in_its_content(cx: &mut TestAppContext) {
+        let top = Rc::new(Cell::new(px(-1.)));
+        let window = cx.add_window({
+            let top = top.clone();
+            move |_, _| StickyInPaddedView { top }
+        });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        // Held above 50 - 40 = 10, it would rise to 0; the content starts at 20.
+        assert_eq!(top.get(), px(20.));
+    }
+
+    struct StickyInUniformList {
+        scroll_handle: crate::UniformListScrollHandle,
+        tops: Rc<RefCell<[Pixels; 2]>>,
+    }
+
+    impl Render for StickyInUniformList {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let tops = self.tops.clone();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_none().w_full().h(px(100.)))
+                .child(
+                    crate::uniform_list("rows", 4, move |range, _, _| {
+                        range
+                            .map(|index| {
+                                let tops = tops.clone();
+                                div().w_full().h(px(40.)).child(
+                                    div().w_full().h(px(10.)).sticky().top_0().child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                if let Some(top) = tops.borrow_mut().get_mut(index)
+                                                {
+                                                    *top = bounds.origin.y;
+                                                }
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .track_scroll(&self.scroll_handle)
+                    .flex_none()
+                    .w(px(100.))
+                    .h(px(50.)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn sticky_element_in_a_uniform_list_item_sticks_to_the_list(cx: &mut TestAppContext) {
+        let scroll_handle = crate::UniformListScrollHandle::new();
+        let tops = Rc::new(RefCell::new([px(-1.); 2]));
+        let window = cx.add_window({
+            let scroll_handle = scroll_handle.clone();
+            let tops = tops.clone();
+            move |_, _| StickyInUniformList {
+                scroll_handle,
+                tops,
+            }
+        });
+        scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(-20.)));
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        // The list starts at 100; row 0 spans 80..120 and row 1 120..160.
+        assert_eq!(*tops.borrow(), [px(100.), px(120.)]);
+    }
 }
