@@ -765,6 +765,10 @@ pub(super) fn add_view_methods(decl: &mut ClassBuilder) {
             hit_test as extern "C" fn(_, Sel, NSPoint) -> *mut AnyObject,
         );
         decl.add_method(
+            sel!(acceptsFirstResponder),
+            accepts_first_responder as extern "C" fn(_, Sel) -> Bool,
+        );
+        decl.add_method(
             sel!(becomeFirstResponder),
             become_first_responder as extern "C" fn(_, Sel) -> Bool,
         );
@@ -1359,6 +1363,13 @@ fn update_accessibility_focus(window_state: &Rc<Mutex<MacWindowState>>, is_first
     if let Some(events) = events {
         events.raise();
     }
+}
+
+/// AppKit makes a pressed view the first responder only when it accepts it, so a
+/// press on the GPUI view gives it the keyboard. A composition above the view can
+/// rely on keys reaching GPUI after a click on it.
+extern "C" fn accepts_first_responder(_: &AnyObject, _: Sel) -> Bool {
+    Bool::YES
 }
 
 extern "C" fn become_first_responder(this: &AnyObject, _: Sel) -> Bool {
