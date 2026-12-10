@@ -718,17 +718,25 @@ impl TextMeasure {
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
-                line_wrapper.truncate_wrapped_line(
+                line_wrapper.truncate_wrapped_line_with_word_break(
                     text.clone(),
                     wrap_width,
                     max_lines,
                     &truncation_affix,
                     &runs,
                     truncate_from,
+                    text_style.word_break,
                 )
             } else if let Some(unclipped) = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
+                .shape_text(
+                    text.clone(),
+                    font_size,
+                    &runs,
+                    None,
+                    None,
+                    text_style.word_break,
+                )
                 .log_err()
                 && unclipped
                     .iter()
@@ -764,6 +772,7 @@ impl TextMeasure {
                 &runs,
                 wrap_width,            // Wrap if we know the width.
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
+                text_style.word_break,
             )
             .log_err()
             .map(|lines| (lines, len))

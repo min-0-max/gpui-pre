@@ -24,7 +24,7 @@ use crate::{
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
     Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, WordBreak, point, px, size,
 };
 use collections::HashMap;
 use gpui_util::ResultExt;
@@ -2858,6 +2858,7 @@ impl Interactivity {
                         &[window.text_style().to_run(str_len)],
                         None,
                         None,
+                        WordBreak::Normal,
                     )
                     .ok()
                     .and_then(|mut text| text.pop())

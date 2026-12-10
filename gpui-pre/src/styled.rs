@@ -3,7 +3,7 @@ use crate::{
     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
     FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, GridTrack, Hsla, JustifyContent,
     Length, Pixels, Position, SharedString, StrikethroughStyle, StyleRefinement, TextAlign,
-    TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
+    TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, WordBreak, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -89,6 +89,19 @@ pub trait Styled: Sized {
     /// [Docs](https://tailwindcss.com/docs/whitespace#nowrap)
     fn whitespace_nowrap(mut self) -> Self {
         self.text_style().white_space = Some(WhiteSpace::Nowrap);
+        self
+    }
+
+    /// Sets the line breaking between CJK, kana, and Hangul characters to `normal`.
+    fn word_break_normal(mut self) -> Self {
+        self.text_style().word_break = Some(WordBreak::Normal);
+        self
+    }
+
+    /// Sets the line breaking between CJK, kana, and Hangul characters to `keep-all`.
+    /// No line break is allowed between two such characters.
+    fn word_break_keep_all(mut self) -> Self {
+        self.text_style().word_break = Some(WordBreak::KeepAll);
         self
     }
 

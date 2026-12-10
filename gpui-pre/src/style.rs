@@ -534,6 +534,17 @@ pub enum WhiteSpace {
     Nowrap,
 }
 
+/// How lines may break between CJK, kana, and Hangul characters
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum WordBreak {
+    /// Lines may break between any two CJK, kana, or Hangul characters
+    #[default]
+    Normal,
+    /// No line break between two CJK, kana, or Hangul characters.
+    /// Breaks at spaces and at punctuation are unchanged.
+    KeepAll,
+}
+
 /// How to truncate text that overflows the width of the element
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum TextOverflow {
@@ -604,6 +615,9 @@ pub struct TextStyle {
     /// How to handle whitespace in the text
     pub white_space: WhiteSpace,
 
+    /// How lines may break between CJK, kana, and Hangul characters
+    pub word_break: WordBreak,
+
     /// The text should be truncated if it overflows the width of the element
     pub text_overflow: Option<TextOverflow>,
 
@@ -633,6 +647,7 @@ impl Default for TextStyle {
             underline: None,
             strikethrough: None,
             white_space: WhiteSpace::Normal,
+            word_break: WordBreak::Normal,
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,

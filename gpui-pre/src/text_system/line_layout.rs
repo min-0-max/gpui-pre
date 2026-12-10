@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, WordBreak, point, px,
+};
 use collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
@@ -196,6 +198,7 @@ impl LineLayout {
         text: &str,
         wrap_width: Pixels,
         max_lines: Option<usize>,
+        word_break: WordBreak,
         scratch: &mut WrapScratch,
     ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
@@ -220,8 +223,10 @@ impl LineLayout {
                 .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
         );
         break_indices.clear();
-        break_indices
-            .extend(LineWrapper::break_indices(text).filter(|index| glyph_indices.contains(index)));
+        break_indices.extend(
+            LineWrapper::break_indices_for(text, word_break)
+                .filter(|index| glyph_indices.contains(index)),
+        );
         let mut glyphs = self
             .runs
             .iter()
@@ -623,6 +628,7 @@ impl LineLayoutCache {
         runs: &[FontRun],
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
+        word_break: WordBreak,
     ) -> Arc<WrappedLineLayout>
     where
         Text: AsRef<str>,
@@ -635,6 +641,7 @@ impl LineLayoutCache {
             runs,
             wrap_width,
             max_lines,
+            word_break,
             force_width: None,
         } as &dyn AsCacheKeyRef;
 
@@ -662,6 +669,7 @@ impl LineLayoutCache {
                     text.as_ref(),
                     wrap_width,
                     max_lines,
+                    word_break,
                     &mut self.wrap_scratch.borrow_mut(),
                 )
             } else {
@@ -678,6 +686,7 @@ impl LineLayoutCache {
                 runs: SmallVec::from(runs),
                 wrap_width,
                 max_lines,
+                word_break,
                 force_width: None,
             });
 
@@ -710,6 +719,7 @@ impl LineLayoutCache {
             runs,
             wrap_width: None,
             max_lines: None,
+            word_break: WordBreak::Normal,
             force_width,
         } as &dyn AsCacheKeyRef;
 
@@ -744,6 +754,7 @@ impl LineLayoutCache {
                 runs: SmallVec::from(runs),
                 wrap_width: None,
                 max_lines: None,
+                word_break: WordBreak::Normal,
                 force_width,
             });
             let layout = Arc::new(layout);
@@ -894,6 +905,7 @@ struct CacheKey {
     runs: SmallVec<[FontRun; 1]>,
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
+    word_break: WordBreak,
     force_width: Option<Pixels>,
 }
 
@@ -904,6 +916,7 @@ struct CacheKeyRef<'a> {
     runs: &'a [FontRun],
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
+    word_break: WordBreak,
     force_width: Option<Pixels>,
 }
 
@@ -929,6 +942,7 @@ impl AsCacheKeyRef for CacheKey {
             runs: self.runs.as_slice(),
             wrap_width: self.wrap_width,
             max_lines: self.max_lines,
+            word_break: self.word_break,
             force_width: self.force_width,
         }
     }
@@ -992,7 +1006,14 @@ mod tests {
                 ..Default::default()
             }];
             text_system
-                .shape_text(text.into(), px(14.), &runs, Some(px(100.)), None)
+                .shape_text(
+                    text.into(),
+                    px(14.),
+                    &runs,
+                    Some(px(100.)),
+                    None,
+                    WordBreak::Normal,
+                )
                 .unwrap()
                 .remove(0)
                 .layout
@@ -1051,7 +1072,13 @@ mod tests {
         layout.len = "你好".len();
         assert_eq!(
             layout
-                .compute_wrap_boundaries("你好", px(15.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries(
+                    "你好",
+                    px(15.),
+                    None,
+                    WordBreak::Normal,
+                    &mut WrapScratch::default()
+                )
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
@@ -1064,7 +1091,13 @@ mod tests {
         layout.len = 1;
         assert!(
             layout
-                .compute_wrap_boundaries("a", px(10.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries(
+                    "a",
+                    px(10.),
+                    None,
+                    WordBreak::Normal,
+                    &mut WrapScratch::default()
+                )
                 .is_empty()
         );
     }
@@ -1085,7 +1118,13 @@ mod tests {
             layout.width = px(indices.len() as f32 * 10.);
             layout.len = text.len();
             assert_eq!(
-                layout.compute_wrap_boundaries(text, px(40.), None, &mut WrapScratch::default()),
+                layout.compute_wrap_boundaries(
+                    text,
+                    px(40.),
+                    None,
+                    WordBreak::Normal,
+                    &mut WrapScratch::default()
+                ),
                 expected_boundaries
                     .into_iter()
                     .map(|glyph_ix| WrapBoundary {
@@ -1111,7 +1150,13 @@ mod tests {
         layout.len = text.len();
         assert_eq!(
             layout
-                .compute_wrap_boundaries(text, px(60.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries(
+                    text,
+                    px(60.),
+                    None,
+                    WordBreak::Normal,
+                    &mut WrapScratch::default()
+                )
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
@@ -1342,11 +1387,25 @@ mod tests {
         }];
 
         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        let cold = cold_cache.layout_wrapped_line(
+            "ab",
+            px(0.),
+            &runs,
+            Some(px(0.)),
+            None,
+            WordBreak::Normal,
+        );
 
         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None, WordBreak::Normal);
+        let warm = warm_cache.layout_wrapped_line(
+            "ab",
+            px(0.),
+            &runs,
+            Some(px(0.)),
+            None,
+            WordBreak::Normal,
+        );
 
         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
     }
@@ -1361,10 +1420,18 @@ mod tests {
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
 
-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+        let unclamped =
+            cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None, WordBreak::Normal);
         assert!(unclamped.wrap_boundaries.len() > 1);
 
-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+        let clamped = cache.layout_wrapped_line(
+            text,
+            px(14.),
+            &runs,
+            Some(px(50.)),
+            Some(1),
+            WordBreak::Normal,
+        );
         assert!(clamped.wrap_boundaries.is_empty());
     }
 }

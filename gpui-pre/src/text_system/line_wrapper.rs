@@ -1,4 +1,4 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
+use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, WordBreak, px};
 use collections::HashMap;
 use std::{borrow::Cow, iter, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -83,6 +83,17 @@ impl LineWrapper {
         wrap_width: Pixels,
         indent_adjustment: IndentAdjustment,
     ) -> impl Iterator<Item = Boundary> + 'a {
+        self.wrap_line_with_word_break(fragments, wrap_width, indent_adjustment, WordBreak::Normal)
+    }
+
+    /// Like [`Self::wrap_line`], but breaks lines according to `word_break`.
+    pub fn wrap_line_with_word_break<'a>(
+        &'a mut self,
+        fragments: &'a [LineFragment],
+        wrap_width: Pixels,
+        indent_adjustment: IndentAdjustment,
+        word_break: WordBreak,
+    ) -> impl Iterator<Item = Boundary> + 'a {
         let mut width = px(0.);
         let mut first_non_whitespace_ix = None;
         let mut base_indent = None;
@@ -110,7 +121,7 @@ impl LineWrapper {
                 }
             }
         }
-        let mut break_indices = Self::break_indices(text).peekable();
+        let mut break_indices = Self::break_indices_for(text, word_break).peekable();
         let mut grapheme_indices = text
             .grapheme_indices(true)
             .map(|(index, _)| index)
@@ -420,6 +431,28 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
+        self.truncate_wrapped_line_with_word_break(
+            text,
+            wrap_width,
+            max_lines,
+            truncation_affix,
+            runs,
+            truncate_from,
+            WordBreak::Normal,
+        )
+    }
+
+    /// Like [`Self::truncate_wrapped_line`], but breaks lines according to `word_break`.
+    pub fn truncate_wrapped_line_with_word_break<'a>(
+        &mut self,
+        text: SharedString,
+        wrap_width: Pixels,
+        max_lines: usize,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+        truncate_from: TruncateFrom,
+        word_break: WordBreak,
+    ) -> (SharedString, Cow<'a, [TextRun]>) {
         if max_lines <= 1 || truncate_from == TruncateFrom::Start {
             return self.truncate_line(
                 text,
@@ -447,7 +480,7 @@ impl LineWrapper {
         let mut indent: Option<u32> = None;
         let mut truncate_ix = 0usize;
 
-        let mut break_indices = Self::break_indices(&text).peekable();
+        let mut break_indices = Self::break_indices_for(&text, word_break).peekable();
         for (ix, c) in text.char_indices() {
             // Consume boundaries on newlines too, so skipping an empty line does not
             // leave the iterator stuck before subsequent text.
@@ -551,6 +584,16 @@ impl LineWrapper {
             .segment_str(text)
     }
 
+    /// The byte offsets in `text` at which a line break is allowed under `word_break`.
+    pub(crate) fn break_indices_for(
+        text: &str,
+        word_break: WordBreak,
+    ) -> impl Iterator<Item = usize> + '_ {
+        Self::break_indices(text).filter(move |&index| {
+            word_break == WordBreak::Normal || !is_between_keep_all_chars(text, index)
+        })
+    }
+
     #[inline(always)]
     fn width_for_char(&mut self, c: char) -> Pixels {
         width_for_char(
@@ -561,6 +604,28 @@ impl LineWrapper {
             self.font_size,
         ) + self.letter_spacing
     }
+}
+
+/// Whether `index` lies between two characters that `word-break: keep-all` keeps together.
+fn is_between_keep_all_chars(text: &str, index: usize) -> bool {
+    let before = text[..index].chars().next_back();
+    let after = text[index..].chars().next();
+    matches!((before, after), (Some(before), Some(after))
+        if is_keep_all_char(before) && is_keep_all_char(after))
+}
+
+/// Whether `c` is a CJK ideograph, kana, or Hangul character.
+fn is_keep_all_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF // Hiragana and Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0x1100..=0x11FF // Hangul Jamo
+            | 0x3130..=0x318F // Hangul Compatibility Jamo
+            | 0xAC00..=0xD7AF // Hangul Syllables
+    )
 }
 
 #[inline(always)]
@@ -1145,8 +1210,6 @@ mod tests {
 
     #[test]
     fn test_break_indices_for_keep_all() {
-        use crate::WordBreak;
-
         let han = "你好世界";
         assert_eq!(
             LineWrapper::break_indices_for(han, WordBreak::Normal).collect::<Vec<_>>(),
@@ -1154,14 +1217,15 @@ mod tests {
         );
         assert_eq!(
             LineWrapper::break_indices_for(han, WordBreak::KeepAll).collect::<Vec<_>>(),
-            [han.len()],
+            [0, han.len()],
         );
 
-        // Only the break after the space survives; the end of text is always a break.
+        // Only the break after the space survives. The start (0) and the end of
+        // text are always reported as break positions.
         let hangul = "안녕하세요 세계";
         assert_eq!(
             LineWrapper::break_indices_for(hangul, WordBreak::KeepAll).collect::<Vec<_>>(),
-            [16, hangul.len()],
+            [0, 16, hangul.len()],
         );
 
         // Keep-all only suppresses breaks between two CJK letters. Latin to Hangul
@@ -1169,7 +1233,7 @@ mod tests {
         let mixed = "abc가나";
         assert_eq!(
             LineWrapper::break_indices_for(mixed, WordBreak::KeepAll).collect::<Vec<_>>(),
-            [3, mixed.len()],
+            [0, 3, mixed.len()],
         );
     }
 
@@ -1468,6 +1532,7 @@ mod tests {
                     ],
                     Some(px(72.)),
                     None,
+                    WordBreak::Normal,
                 )
                 .unwrap();
 
