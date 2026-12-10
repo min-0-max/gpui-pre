@@ -1138,6 +1138,36 @@ mod tests {
     }
 
     #[test]
+    fn test_break_indices_for_keep_all() {
+        use crate::WordBreak;
+
+        let han = "你好世界";
+        assert_eq!(
+            LineWrapper::break_indices_for(han, WordBreak::Normal).collect::<Vec<_>>(),
+            LineWrapper::break_indices(han).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            LineWrapper::break_indices_for(han, WordBreak::KeepAll).collect::<Vec<_>>(),
+            [han.len()],
+        );
+
+        // Only the break after the space survives; the end of text is always a break.
+        let hangul = "안녕하세요 세계";
+        assert_eq!(
+            LineWrapper::break_indices_for(hangul, WordBreak::KeepAll).collect::<Vec<_>>(),
+            [16, hangul.len()],
+        );
+
+        // Keep-all only suppresses breaks between two CJK letters. Latin to Hangul
+        // keeps its break, and the break between the two Hangul syllables is dropped.
+        let mixed = "abc가나";
+        assert_eq!(
+            LineWrapper::break_indices_for(mixed, WordBreak::KeepAll).collect::<Vec<_>>(),
+            [3, mixed.len()],
+        );
+    }
+
+    #[test]
     fn test_truncate_line_end() {
         let mut wrapper = build_wrapper();
 
