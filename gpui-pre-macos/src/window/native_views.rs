@@ -1562,6 +1562,21 @@ mod tests {
     }
 
     #[test]
+    fn a_press_makes_the_gpui_view_the_first_responder() {
+        // AppKit makes a pressed view the first responder only when it accepts
+        // it, so a window composition above GPUI relies on this answer.
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: The class is registered at load, and a view without window
+            // state answers without reading it.
+            unsafe {
+                let view: Retained<AnyObject> = msg_send![super::super::VIEW_CLASS, new];
+                let accepts: Bool = msg_send![&*view, acceptsFirstResponder];
+                assert!(accepts.as_bool());
+            }
+        });
+    }
+
+    #[test]
     fn gpui_is_owed_the_release_of_each_button_pressed_in_a_native_view() {
         let mut views = NativeViews::default();
         views.note_button_pressed_in_view(0);
