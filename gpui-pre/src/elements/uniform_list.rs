@@ -368,6 +368,16 @@ impl Element for UniformList {
             height: longest_item_size.height * self.item_count,
         };
 
+        // The list is the view sticky elements in its items stick in: its padding box.
+        let sticky_view = crate::window::StickyView {
+            bounds: Bounds::from_corners(
+                bounds.origin + point(border.left, border.top),
+                bounds.bottom_right() - point(border.right, border.bottom),
+            ),
+            axes: point(can_scroll_horizontally, true),
+            content_size,
+        };
+
         let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
         let item_height = longest_item_size.height;
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
@@ -494,46 +504,50 @@ impl Element for UniformList {
                     };
 
                     let content_mask = ContentMask { bounds };
-                    window.with_content_mask(Some(content_mask), |window| {
-                        for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
-                            let item_top = item_height_f64 * ix as f64 - scroll_top;
-                            let item_origin = padded_bounds.origin
-                                + point(scroll_offset.x, Pixels::from(item_top));
+                    window.with_sticky_view(Some(sticky_view), |window| {
+                        window.with_content_mask(Some(content_mask), |window| {
+                            for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
+                                let item_top = item_height_f64 * ix as f64 - scroll_top;
+                                let item_origin = padded_bounds.origin
+                                    + point(scroll_offset.x, Pixels::from(item_top));
 
-                            let available_width = if can_scroll_horizontally {
-                                padded_bounds.size.width + scroll_offset.x.abs()
-                            } else {
-                                padded_bounds.size.width
-                            };
-                            let available_space = size(
-                                AvailableSpace::Definite(available_width),
-                                AvailableSpace::Definite(item_height),
-                            );
-                            item.layout_as_root(available_space, window, cx);
-                            item.prepaint_at(item_origin, window, cx);
-                            frame_state.items.push(item);
-                        }
+                                let available_width = if can_scroll_horizontally {
+                                    padded_bounds.size.width + scroll_offset.x.abs()
+                                } else {
+                                    padded_bounds.size.width
+                                };
+                                let available_space = size(
+                                    AvailableSpace::Definite(available_width),
+                                    AvailableSpace::Definite(item_height),
+                                );
+                                item.layout_as_root(available_space, window, cx);
+                                item.prepaint_at(item_origin, window, cx);
+                                frame_state.items.push(item);
+                            }
 
-                        let bounds =
-                            Bounds::new(padded_bounds.origin + scroll_offset, padded_bounds.size);
-                        for decoration in &self.decorations {
-                            let mut decoration = decoration.as_ref().compute(
-                                visible_range.clone(),
-                                bounds,
-                                scroll_offset,
-                                item_height,
-                                self.item_count,
-                                window,
-                                cx,
+                            let bounds = Bounds::new(
+                                padded_bounds.origin + scroll_offset,
+                                padded_bounds.size,
                             );
-                            let available_space = size(
-                                AvailableSpace::Definite(bounds.size.width),
-                                AvailableSpace::Definite(bounds.size.height),
-                            );
-                            decoration.layout_as_root(available_space, window, cx);
-                            decoration.prepaint_at(bounds.origin, window, cx);
-                            frame_state.decorations.push(decoration);
-                        }
+                            for decoration in &self.decorations {
+                                let mut decoration = decoration.as_ref().compute(
+                                    visible_range.clone(),
+                                    bounds,
+                                    scroll_offset,
+                                    item_height,
+                                    self.item_count,
+                                    window,
+                                    cx,
+                                );
+                                let available_space = size(
+                                    AvailableSpace::Definite(bounds.size.width),
+                                    AvailableSpace::Definite(bounds.size.height),
+                                );
+                                decoration.layout_as_root(available_space, window, cx);
+                                decoration.prepaint_at(bounds.origin, window, cx);
+                                frame_state.decorations.push(decoration);
+                            }
+                        })
                     });
                 }
 

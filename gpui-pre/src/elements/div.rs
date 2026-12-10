@@ -1455,6 +1455,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Set whether this element is disabled in the accessibility tree.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = Some(disabled);
+        self
+    }
+
     /// Set the numeric value for this element.
     fn aria_numeric_value(mut self, value: f64) -> Self {
         self.interactivity().aria.numeric_value = Some(value);
@@ -1954,6 +1960,9 @@ impl Div {
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
     child_layout_ids: SmallVec<[LayoutId; 2]>,
+    /// The indices of the children that are sticky, which prepaint and paint after the
+    /// others so they draw over them and take the pointer first, as CSS stacks them.
+    sticky_children: SmallVec<[usize; 1]>,
 }
 
 /// Interactivity state displayed an manipulated in the inspector.
@@ -2059,7 +2068,13 @@ impl Element for Div {
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (
+            layout_id,
+            DivFrameState {
+                child_layout_ids,
+                sticky_children: SmallVec::new(),
+            },
+        )
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -2083,6 +2098,15 @@ impl Element for Div {
         } else {
             0
         });
+
+        request_layout.sticky_children = request_layout
+            .child_layout_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| window.is_sticky_layout(**id))
+            .map(|(index, _)| index)
+            .collect();
+        let sticky_children = &request_layout.sticky_children;
 
         let mut child_min = point(Pixels::MAX, Pixels::MAX);
         let mut child_max = Point::default();
@@ -2127,20 +2151,70 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                // An element scrolling on an axis is the view its sticky descendants
+                // stick in on that axis: its padding box.
+                let axes = Point {
+                    x: style.overflow.x == Overflow::Scroll,
+                    y: style.overflow.y == Overflow::Scroll,
+                };
+                let sticky_view = (axes.x || axes.y).then(|| {
+                    let border = style.border_widths.to_pixels(window.rem_size());
+                    crate::window::StickyView {
+                        bounds: Bounds {
+                            origin: bounds.origin + point(border.left, border.top),
+                            size: size(
+                                (bounds.size.width - border.left - border.right).max(px(0.)),
+                                (bounds.size.height - border.top - border.bottom).max(px(0.)),
+                            ),
+                        },
+                        axes,
+                        content_size,
+                    }
+                });
+
                 window.with_image_cache(image_cache, |window| {
-                    window.with_element_offset(scroll_offset, |window| {
-                        if let Some(order_fn) = &self.prepaint_order_fn {
-                            let order = order_fn(window, cx);
-                            for idx in order {
-                                if let Some(child) = self.children.get_mut(idx) {
+                    window.with_sticky_view(sticky_view, |window| {
+                        window.with_element_offset(scroll_offset, |window| {
+                            // Children prepaint in place, so the dispatch tree and the
+                            // accessibility tree keep their order; a sticky child's hitboxes
+                            // are then lifted over those of the siblings after it.
+                            let mut lifted: SmallVec<[(usize, usize); 1]> = SmallVec::new();
+                            let mut prepaint_child =
+                                |idx: usize,
+                                 child: &mut AnyElement,
+                                 window: &mut Window,
+                                 cx: &mut App| {
+                                    let start = window.next_frame.hitboxes.len();
                                     child.prepaint(window, cx);
+                                    if sticky_children.contains(&idx) {
+                                        lifted.push((start, window.next_frame.hitboxes.len()));
+                                    }
+                                };
+                            if let Some(order_fn) = &self.prepaint_order_fn {
+                                let order = order_fn(window, cx);
+                                for idx in order {
+                                    if let Some(child) = self.children.get_mut(idx) {
+                                        prepaint_child(idx, child, window, cx);
+                                    }
+                                }
+                            } else {
+                                for (idx, child) in self.children.iter_mut().enumerate() {
+                                    prepaint_child(idx, child, window, cx);
                                 }
                             }
-                        } else {
-                            for child in &mut self.children {
-                                child.prepaint(window, cx);
+                            let end = window.next_frame.hitboxes.len();
+                            for (start, stop) in lifted {
+                                if stop > start && end > stop {
+                                    window.next_frame.hitbox_lifts.push(
+                                        crate::window::HitboxLift {
+                                            start,
+                                            len: stop - start,
+                                            skip: end - stop,
+                                        },
+                                    );
+                                }
                             }
-                        }
+                        })
                     });
 
                     if let Some(listener) = self.prepaint_listener.as_ref() {
@@ -2159,7 +2233,7 @@ impl Element for Div {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Option<Hitbox>,
         window: &mut Window,
         cx: &mut App,
@@ -2183,8 +2257,23 @@ impl Element for Div {
                         return;
                     }
 
-                    for child in &mut self.children {
-                        child.paint(window, cx);
+                    // Sticky children paint after their siblings, so they draw over
+                    // them, but take their focus handles in their place in the tab order.
+                    let sticky_children = &request_layout.sticky_children;
+                    let mut places: SmallVec<[usize; 1]> = SmallVec::new();
+                    for (idx, child) in self.children.iter_mut().enumerate() {
+                        if sticky_children.contains(&idx) {
+                            places.push(window.next_frame.tab_stops.paint_index());
+                        } else {
+                            child.paint(window, cx);
+                        }
+                    }
+                    for (&idx, place) in sticky_children.iter().zip(places) {
+                        if let Some(child) = self.children.get_mut(idx) {
+                            window.next_frame.tab_stops.begin_defer(place);
+                            child.paint(window, cx);
+                            window.next_frame.tab_stops.end_defer();
+                        }
                     }
                 },
             )
@@ -2201,6 +2290,7 @@ pub(crate) struct AriaProperties {
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
+    pub(crate) disabled: Option<bool>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
     pub(crate) max_numeric_value: Option<f64>,
@@ -3657,6 +3747,13 @@ impl Interactivity {
         }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
+        }
+        if let Some(disabled) = self.aria.disabled {
+            if disabled {
+                node.set_disabled();
+            } else {
+                node.clear_disabled();
+            }
         }
         if let Some(value) = self.aria.numeric_value {
             node.set_numeric_value(value);
@@ -5861,5 +5958,416 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct StickySections {
+        scroll_handle: ScrollHandle,
+        header_tops: Rc<RefCell<[Pixels; 2]>>,
+    }
+
+    impl Render for StickySections {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let section = |index: usize, height: Pixels, tops: Rc<RefCell<[Pixels; 2]>>| {
+                div().w_full().h(height).child(
+                    div().w_full().h(px(10.)).sticky().top_0().child(
+                        canvas(
+                            move |bounds, _, _| tops.borrow_mut()[index] = bounds.origin.y,
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    ),
+                )
+            };
+            div().size_full().child(
+                div()
+                    .id("view")
+                    .w(px(100.))
+                    .h(px(50.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(section(0, px(40.), self.header_tops.clone()))
+                    .child(section(1, px(100.), self.header_tops.clone())),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn sticky_header_sticks_to_the_scroll_view_within_its_section(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let header_tops = Rc::new(RefCell::new([px(0.); 2]));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let header_tops = header_tops.clone();
+                move |_, _| StickySections {
+                    scroll_handle,
+                    header_tops,
+                }
+            })
+            .into();
+        let mut draw_at = |y: f32| {
+            scroll_handle.set_offset(point(px(0.), px(-y)));
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            *header_tops.borrow()
+        };
+
+        // Not scrolled: both headers where the flow puts them.
+        assert_eq!(draw_at(0.), [px(0.), px(40.)]);
+        // Section 0 spans -20..20: its header holds the view's top.
+        assert_eq!(draw_at(20.), [px(0.), px(20.)]);
+        // Section 0 spans -35..5: its header leaves with the section's end.
+        assert_eq!(draw_at(35.), [px(-5.), px(5.)]);
+        // Section 1 spans -20..80: its header holds the top, section 0's is gone.
+        assert_eq!(draw_at(60.), [px(-30.), px(0.)]);
+    }
+
+    struct StickyOverRows {
+        scroll_handle: ScrollHandle,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for StickyOverRows {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let part = |name: &'static str, events: Rc<RefCell<Vec<&'static str>>>| {
+                let painted = events.clone();
+                div()
+                    .w_full()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        events.borrow_mut().push(name)
+                    })
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, _, _| painted.borrow_mut().push(name),
+                        )
+                        .size_full(),
+                    )
+            };
+            div().size_full().child(
+                div()
+                    .id("view")
+                    .w(px(100.))
+                    .h(px(50.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(100.))
+                            .child(
+                                part("header", self.events.clone())
+                                    .h(px(10.))
+                                    .sticky()
+                                    .top_0(),
+                            )
+                            .child(part("row", self.events.clone()).h(px(90.))),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn sticky_element_paints_and_takes_the_pointer_over_later_siblings(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let events = events.clone();
+                move |_, _| StickyOverRows {
+                    scroll_handle,
+                    events,
+                }
+            })
+            .into();
+        scroll_handle.set_offset(point(px(0.), px(-20.)));
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        // The header holds 0..10 and the row, after it in the flow, spans -10..80.
+        assert_eq!(*events.borrow(), ["row", "header"]);
+
+        events.borrow_mut().clear();
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(5.), px(5.)),
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(*events.borrow(), ["header"]);
+    }
+
+    struct StickyInPaddedView {
+        top: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for StickyInPaddedView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let top = self.top.clone();
+            div().size_full().child(
+                div()
+                    .id("view")
+                    .w(px(100.))
+                    .h(px(50.))
+                    .py(px(20.))
+                    .overflow_y_scroll()
+                    .child(
+                        div().w_full().h(px(10.)).sticky().bottom(px(40.)).child(
+                            canvas(
+                                move |bounds, _, _| top.set(bounds.origin.y),
+                                |_, _, _, _| {},
+                            )
+                            .size_full(),
+                        ),
+                    )
+                    .child(div().w_full().h(px(100.))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn sticky_child_of_the_scroll_view_stays_in_its_content(cx: &mut TestAppContext) {
+        let top = Rc::new(Cell::new(px(-1.)));
+        let window = cx.add_window({
+            let top = top.clone();
+            move |_, _| StickyInPaddedView { top }
+        });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        // Held above 50 - 40 = 10, it would rise to 0; the content starts at 20.
+        assert_eq!(top.get(), px(20.));
+    }
+
+    struct StickyInUniformList {
+        scroll_handle: crate::UniformListScrollHandle,
+        tops: Rc<RefCell<[Pixels; 2]>>,
+    }
+
+    impl Render for StickyInUniformList {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let tops = self.tops.clone();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_none().w_full().h(px(100.)))
+                .child(
+                    crate::uniform_list("rows", 4, move |range, _, _| {
+                        range
+                            .map(|index| {
+                                let tops = tops.clone();
+                                div().w_full().h(px(40.)).child(
+                                    div().w_full().h(px(10.)).sticky().top_0().child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                if let Some(top) = tops.borrow_mut().get_mut(index)
+                                                {
+                                                    *top = bounds.origin.y;
+                                                }
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .track_scroll(&self.scroll_handle)
+                    .flex_none()
+                    .w(px(100.))
+                    .h(px(50.)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn sticky_element_in_a_uniform_list_item_sticks_to_the_list(cx: &mut TestAppContext) {
+        let scroll_handle = crate::UniformListScrollHandle::new();
+        let tops = Rc::new(RefCell::new([px(-1.); 2]));
+        let window = cx.add_window({
+            let scroll_handle = scroll_handle.clone();
+            let tops = tops.clone();
+            move |_, _| StickyInUniformList {
+                scroll_handle,
+                tops,
+            }
+        });
+        scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(-20.)));
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        // The list starts at 100; row 0 spans 80..120 and row 1 120..160.
+        assert_eq!(*tops.borrow(), [px(100.), px(120.)]);
+    }
+
+    struct StickyTabOrder {
+        handles: [FocusHandle; 3],
+    }
+
+    impl Render for StickyTabOrder {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let [before, header, after] = &self.handles;
+            div().size_full().child(
+                div()
+                    .id("view")
+                    .w(px(100.))
+                    .h(px(50.))
+                    .overflow_y_scroll()
+                    .child(div().id("before").track_focus(before).w_full().h(px(10.)))
+                    .child(
+                        div()
+                            .id("header")
+                            .track_focus(header)
+                            .w_full()
+                            .h(px(10.))
+                            .sticky()
+                            .top_0(),
+                    )
+                    .child(div().id("after").track_focus(after).w_full().h(px(100.))),
+            )
+        }
+    }
+
+    /// A sticky element draws last, but Tab still reaches it in its place among its
+    /// siblings, as CSS's document order says.
+    #[test]
+    fn sticky_element_keeps_its_place_in_the_tab_order() {
+        let mut cx = TestAppContext::single();
+        let handles = cx.update(|cx| {
+            [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ]
+        });
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let handles = handles.clone();
+                move |_, _| StickyTabOrder { handles }
+            })
+            .into();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let order = cx
+            .update_window(window, |_, window, cx| {
+                let mut order = Vec::new();
+                for _ in 0..3 {
+                    window.focus_next(cx);
+                    order.push(window.focused(cx).map(|handle| handle.id));
+                }
+                order
+            })
+            .unwrap();
+        assert_eq!(
+            order,
+            handles
+                .iter()
+                .map(|handle| Some(handle.id))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    struct TrackGrids;
+
+    impl Render for TrackGrids {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            use crate::{GridTrack, TrackSize, TrackSizing};
+            let cell = |name: &'static str| {
+                div()
+                    .debug_selector(move || name.to_string())
+                    .w_full()
+                    .h(px(10.))
+            };
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .debug_selector(|| "fixed".to_string())
+                        .w(px(300.))
+                        .grid()
+                        .grid_template_cols([
+                            GridTrack::length(px(100.)),
+                            GridTrack::fr(1.),
+                            GridTrack::length(px(50.)),
+                        ])
+                        .child(cell("fixed-0"))
+                        .child(cell("fixed-1"))
+                        .child(cell("fixed-2")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "shrink".to_string())
+                        .w(px(150.))
+                        .grid()
+                        .grid_template_cols([
+                            GridTrack::minmax(TrackSize::Length(px(0.).into()), TrackSize::Fr(1.)),
+                            GridTrack::length(px(100.)),
+                        ])
+                        .child(cell("shrink-0").child(div().w(px(200.)).h(px(10.))))
+                        .child(cell("shrink-1")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "fill".to_string())
+                        .w(px(250.))
+                        .grid()
+                        .grid_template_cols([GridTrack::auto_fill([TrackSizing::length(px(80.))])])
+                        .grid_template_rows([GridTrack::length(px(10.))])
+                        .child(cell("fill-0"))
+                        .child(cell("fill-1"))
+                        .child(cell("fill-2"))
+                        .child(cell("fill-3")),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn grid_template_tracks_size_each_track_as_given(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| TrackGrids);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let mut bounds = |selector: &'static str| {
+            cx.update_window(window.into(), |_, window, _| {
+                window.rendered_frame.debug_bounds.get(selector).copied()
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("{selector} was not rendered"))
+        };
+        let mut at = |grid: &'static str, cell: &'static str| {
+            let grid = bounds(grid).origin;
+            let cell = bounds(cell);
+            (
+                cell.origin.x - grid.x,
+                cell.origin.y - grid.y,
+                cell.size.width,
+            )
+        };
+
+        // 100px, 1fr of the 150px left, 50px.
+        assert_eq!(at("fixed", "fixed-0"), (px(0.), px(0.), px(100.)));
+        assert_eq!(at("fixed", "fixed-1"), (px(100.), px(0.), px(150.)));
+        assert_eq!(at("fixed", "fixed-2"), (px(250.), px(0.), px(50.)));
+        // minmax(0, 1fr) gives up its content's width to fit the 150px.
+        assert_eq!(at("shrink", "shrink-0"), (px(0.), px(0.), px(50.)));
+        assert_eq!(at("shrink", "shrink-1"), (px(50.), px(0.), px(100.)));
+        // Three 80px tracks fit in 250px; the fourth cell starts the next row.
+        assert_eq!(at("fill", "fill-2"), (px(160.), px(0.), px(80.)));
+        assert_eq!(at("fill", "fill-3"), (px(0.), px(10.), px(80.)));
     }
 }

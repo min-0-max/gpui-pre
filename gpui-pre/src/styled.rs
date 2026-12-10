@@ -1,9 +1,9 @@
 use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
-    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length,
-    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
-    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
+    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, GridTrack, Hsla, JustifyContent,
+    Length, Pixels, Position, SharedString, StrikethroughStyle, StyleRefinement, TextAlign,
+    TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -32,6 +32,14 @@ pub trait Styled: Sized {
     gpui_macros::cursor_style_methods!();
     gpui_macros::border_style_methods!();
     gpui_macros::box_shadow_style_methods!();
+
+    /// Makes the element sticky: it keeps its room in the flow and is held inside the nearest
+    /// element scrolling on each axis, as far in from its edges as the insets (`top_0()`,
+    /// `left(px(8.))`, ...) say, while its parent is in view. See [`Position::Sticky`].
+    fn sticky(mut self) -> Self {
+        self.style().position = Some(Position::Sticky);
+        self
+    }
 
     /// Sets the display type of the element to `block`.
     /// [Docs](https://tailwindcss.com/docs/display)
@@ -736,6 +744,13 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the letter spacing of this element and its children: the space added after every grapheme
+    /// cluster, as CSS `letter-spacing` adds it. A negative value tightens the text.
+    fn letter_spacing(mut self, spacing: impl Into<Pixels>) -> Self {
+        self.text_style().letter_spacing = Some(spacing.into());
+        self
+    }
+
     /// Sets the line height of this element and its children.
     fn line_height(mut self, line_height: impl Into<DefiniteLength>) -> Self {
         self.text_style().line_height = Some(line_height.into());
@@ -745,6 +760,21 @@ pub trait Styled: Sized {
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);
+        self
+    }
+
+    /// Sets the column tracks of this element, each sized as given, as CSS's
+    /// `grid-template-columns`: `[GridTrack::length(px(100.)), GridTrack::fr(1.)]`.
+    /// Where set, they take the place of [`Styled::grid_cols`].
+    fn grid_template_cols(mut self, tracks: impl IntoIterator<Item = GridTrack>) -> Self {
+        self.style().grid_col_tracks = Some(tracks.into_iter().collect());
+        self
+    }
+
+    /// Sets the row tracks of this element, each sized as given, as CSS's
+    /// `grid-template-rows`. Where set, they take the place of [`Styled::grid_rows`].
+    fn grid_template_rows(mut self, tracks: impl IntoIterator<Item = GridTrack>) -> Self {
+        self.style().grid_row_tracks = Some(tracks.into_iter().collect());
         self
     }
 

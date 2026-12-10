@@ -1058,6 +1058,10 @@ pub(crate) struct Frame {
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
+    /// Blocks of `hitboxes` that hit tests take as if inserted later: those of sticky
+    /// elements, which draw over the siblings after them but stay in place in `hitboxes`,
+    /// the dispatch tree and the tab order. In insertion order, innermost first.
+    pub(crate) hitbox_lifts: Vec<HitboxLift>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
@@ -1114,6 +1118,7 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
+            hitbox_lifts: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
@@ -1144,6 +1149,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.hitboxes.clear();
+        self.hitbox_lifts.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
@@ -1177,10 +1183,35 @@ impl Frame {
             .into_inner()
     }
 
+    /// The hitboxes from topmost to bottommost: inserted last first, with the lifted
+    /// blocks moved over the hitboxes they draw over.
+    fn hitboxes_top_down(&self) -> impl Iterator<Item = &Hitbox> {
+        let order = (!self.hitbox_lifts.is_empty()).then(|| {
+            let mut order = (0..self.hitboxes.len()).collect::<Vec<_>>();
+            for lift in &self.hitbox_lifts {
+                if let Some(block) = order.get_mut(lift.start..lift.start + lift.len + lift.skip) {
+                    block.rotate_left(lift.len);
+                }
+            }
+            order
+        });
+        let (plain, lifted) = match order {
+            Some(order) => (
+                None,
+                Some(order.into_iter().rev().map(|ix| &self.hitboxes[ix])),
+            ),
+            None => (Some(self.hitboxes.iter().rev()), None),
+        };
+        plain
+            .into_iter()
+            .flatten()
+            .chain(lifted.into_iter().flatten())
+    }
+
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in self.hitboxes.iter().rev() {
+        for hitbox in self.hitboxes_top_down() {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if bounds.contains(&position) {
                 hit_test.ids.push(hitbox.id);
@@ -1254,6 +1285,9 @@ pub struct Window {
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
+    /// The padding boxes of the elements scrolling around the one in prepaint, innermost
+    /// last, which sticky elements stick in.
+    pub(crate) sticky_views: Vec<StickyView>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2457,6 +2491,7 @@ impl Window {
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
+            sticky_views: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -4449,6 +4484,21 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        let hitboxes = range.start.hitboxes_index..range.end.hitboxes_index;
+        let moved_to = self.next_frame.hitboxes.len();
+        self.next_frame.hitbox_lifts.extend(
+            self.rendered_frame
+                .hitbox_lifts
+                .iter()
+                .filter(|lift| {
+                    hitboxes.contains(&lift.start)
+                        && lift.start + lift.len + lift.skip <= hitboxes.end
+                })
+                .map(|lift| HitboxLift {
+                    start: lift.start - hitboxes.start + moved_to,
+                    ..*lift
+                }),
+        );
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4631,6 +4681,97 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// Runs `f` with `view` as the innermost scroll view sticky elements stick in.
+    pub(crate) fn with_sticky_view<R>(
+        &mut self,
+        view: Option<StickyView>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(view) = view else {
+            return f(self);
+        };
+        self.sticky_views.push(view);
+        let result = f(self);
+        self.sticky_views.pop();
+        result
+    }
+
+    /// How far a [`crate::Position::Sticky`] element moves from where layout put it, as
+    /// CSS's `position: sticky` says: held inside the nearest view scrolling on each axis
+    /// (or the window), its insets in from that view's edges, and no further than its
+    /// parent's content box. Zero for any other element.
+    /// Whether the layout node is [`crate::Position::Sticky`].
+    pub(crate) fn is_sticky_layout(&self, layout_id: LayoutId) -> bool {
+        self.layout_engine
+            .as_ref()
+            .is_some_and(|engine| engine.is_sticky(layout_id))
+    }
+
+    pub(crate) fn sticky_shift(&mut self, layout_id: LayoutId) -> Point<Pixels> {
+        let scale_factor = self.scale_factor();
+        let Some(sticky) = self
+            .layout_engine
+            .as_mut()
+            .unwrap()
+            .sticky_box(layout_id, scale_factor)
+        else {
+            return Point::default();
+        };
+        let offset = self.pixel_snap_point(self.element_offset());
+        let element = Bounds {
+            origin: sticky.bounds.origin + offset,
+            size: sticky.bounds.size,
+        };
+        let mut containing = Bounds {
+            origin: sticky.containing.origin + offset,
+            size: sticky.containing.size,
+        };
+        let viewport = Bounds {
+            origin: Point::default(),
+            size: self.viewport_size,
+        };
+        let inner_x = self.sticky_views.iter().rev().find(|view| view.axes.x);
+        let inner_y = self.sticky_views.iter().rev().find(|view| view.axes.y);
+        let view_x = inner_x.map_or(viewport, |view| view.bounds);
+        let view_y = inner_y.map_or(viewport, |view| view.bounds);
+        // Where the parent itself scrolls, the containing block is all it scrolls: its
+        // content box, moved by the scroll, as long as its content runs.
+        if sticky.parent_scrolls.x
+            && let Some(view) = inner_x
+        {
+            containing.size.width = containing.size.width.max(view.content_size.width);
+        }
+        if sticky.parent_scrolls.y
+            && let Some(view) = inner_y
+        {
+            containing.size.height = containing.size.height.max(view.content_size.height);
+        }
+        let rem_size = sticky.rem_size;
+        let resolve = |inset: crate::Length, base: Pixels| match inset {
+            crate::Length::Definite(length) => {
+                Some(length.to_pixels(crate::AbsoluteLength::Pixels(base), rem_size))
+            }
+            crate::Length::Auto => None,
+        };
+        let (start_y, end_y) = (containing.top(), containing.bottom());
+        let (start_x, end_x) = (containing.left(), containing.right());
+        let y = stick(
+            (element.top(), element.bottom()),
+            (sticky.margin.top, sticky.margin.bottom),
+            (start_y, end_y),
+            resolve(sticky.inset.top, view_y.size.height).map(|top| view_y.top() + top),
+            resolve(sticky.inset.bottom, view_y.size.height).map(|bottom| view_y.bottom() - bottom),
+        );
+        let x = stick(
+            (element.left(), element.right()),
+            (sticky.margin.left, sticky.margin.right),
+            (start_x, end_x),
+            resolve(sticky.inset.left, view_x.size.width).map(|left| view_x.left() + left),
+            resolve(sticky.inset.right, view_x.size.width).map(|right| view_x.right() - right),
+        );
+        Point { x, y }
     }
 
     /// Updates the global element offset relative to the current offset. This is used to implement
@@ -11355,4 +11496,49 @@ mod inspector_tests {
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
     }
+}
+
+/// Hitboxes `start..start + len` that hit tests take after the `skip` that follow them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HitboxLift {
+    pub start: usize,
+    pub len: usize,
+    pub skip: usize,
+}
+
+/// A view sticky elements stick in: the padding box of an element scrolling on `axes`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StickyView {
+    pub bounds: Bounds<Pixels>,
+    pub axes: Point<bool>,
+    /// The size of what scrolls in the view, its children's extent, which bounds a
+    /// sticky child of the view itself.
+    pub content_size: Size<Pixels>,
+}
+
+/// How far a box spanning `span` along an axis, with `margins`, moves to stay after `from`
+/// and before `to` (when given) within its containing block `block`. Where both cannot hold,
+/// `from` wins. Its margins count only as far as they fit in the containing block.
+fn stick(
+    span: (Pixels, Pixels),
+    margins: (Pixels, Pixels),
+    block: (Pixels, Pixels),
+    from: Option<Pixels>,
+    to: Option<Pixels>,
+) -> Pixels {
+    let (block_start, block_end) = block;
+    let start = span.0 - margins.0.min((span.0 - block_start).max(px(0.)));
+    let end = span.1 + margins.1.min((block_end - span.1).max(px(0.)));
+    let mut shift = px(0.);
+    if let Some(to) = to {
+        if end + shift > to {
+            shift = (to - end).max(shift.min(block_start - start));
+        }
+    }
+    if let Some(from) = from {
+        if start + shift < from {
+            shift = (from - start).min(shift.max(block_end - end));
+        }
+    }
+    shift
 }

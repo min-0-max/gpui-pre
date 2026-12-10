@@ -424,6 +424,7 @@ impl TextSystem {
                 &[FontRun {
                     len: buffer.len(),
                     font_id,
+                    letter_spacing: crate::Pixels::ZERO,
                 }],
             )
             .width
@@ -514,6 +515,17 @@ impl TextSystem {
 
     /// Returns a handle to a line wrapper, for the given font and font size.
     pub fn line_wrapper(self: &Arc<Self>, font: Font, font_size: Pixels) -> LineWrapperHandle {
+        self.spaced_line_wrapper(font, font_size, Pixels::ZERO)
+    }
+
+    /// Returns a handle to a line wrapper, for the given font, font size and letter spacing: every
+    /// character the wrapper measures is followed by the letter spacing, as a shaped line has it.
+    pub fn spaced_line_wrapper(
+        self: &Arc<Self>,
+        font: Font,
+        font_size: Pixels,
+        letter_spacing: Pixels,
+    ) -> LineWrapperHandle {
         let lock = &mut self.wrapper_pool.lock();
         let font_id = self.resolve_font(&font);
         let char_widths = lock
@@ -521,7 +533,13 @@ impl TextSystem {
             .or_default()
             .pop()
             .unwrap_or_default();
-        let wrapper = LineWrapper::new(font_id, font_size, self.clone(), char_widths);
+        let wrapper = LineWrapper::new(
+            font_id,
+            font_size,
+            letter_spacing,
+            self.clone(),
+            char_widths,
+        );
 
         LineWrapperHandle {
             wrapper: Some(wrapper),
@@ -774,6 +792,7 @@ impl WindowTextSystem {
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
+                    && font_run.letter_spacing == run.letter_spacing
                     && !decoration_changed
                 {
                     font_run.len += run_len_within_line;
@@ -781,6 +800,7 @@ impl WindowTextSystem {
                     font_runs.push(FontRun {
                         len: run_len_within_line,
                         font_id,
+                        letter_spacing: run.letter_spacing,
                     });
                 }
 
@@ -901,6 +921,7 @@ impl WindowTextSystem {
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && font_run.letter_spacing == run.letter_spacing
                 && !decoration_changed
             {
                 font_run.len += run.len;
@@ -908,6 +929,7 @@ impl WindowTextSystem {
                 font_runs.push(FontRun {
                     len: run.len,
                     font_id,
+                    letter_spacing: run.letter_spacing,
                 });
             }
         }
@@ -926,6 +948,7 @@ impl WindowTextSystem {
                 &[FontRun {
                     len: buffer.len(),
                     font_id,
+                    letter_spacing: crate::Pixels::ZERO,
                 }],
                 None,
             )
@@ -1095,6 +1118,8 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// The space added after every grapheme cluster of the run (see [`FontRun::letter_spacing`]).
+    pub letter_spacing: Pixels,
 }
 
 #[cfg(all(target_os = "macos", test))]

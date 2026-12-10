@@ -146,6 +146,19 @@ pub struct TaffyLayoutEngine {
     layout_bounds_scratch_space: Vec<LayoutId>,
 }
 
+/// A sticky node as [`TaffyLayoutEngine::sticky_box`] reports it.
+pub(crate) struct StickyBox {
+    /// The node's border box.
+    pub bounds: Bounds<Pixels>,
+    pub margin: Edges<Pixels>,
+    pub inset: Edges<Length>,
+    pub rem_size: Pixels,
+    /// The parent's content box.
+    pub containing: Bounds<Pixels>,
+    /// Whether the parent scrolls on each axis, so its content runs past `containing`.
+    pub parent_scrolls: Point<bool>,
+}
+
 /// Layout nodes requested by elements under one element ID path, in request order.
 ///
 /// Elements without IDs are distinguished only by their order within the nearest ancestor
@@ -365,6 +378,68 @@ impl TaffyLayoutEngine {
 
         cache.nodes[node_key(id)].frame = frame;
         id
+    }
+
+    /// Whether the node is [`crate::Position::Sticky`].
+    pub(crate) fn is_sticky(&self, id: LayoutId) -> bool {
+        self.cache
+            .nodes
+            .get(node_key(id.0))
+            .is_some_and(|node| node.style.position == crate::Position::Sticky)
+    }
+
+    /// What `Window::sticky_shift` needs of a node: `None` unless the node is
+    /// [`crate::Position::Sticky`] and has a parent. Lengths are logical pixels in the
+    /// layout's space, before the element offset.
+    pub(crate) fn sticky_box(&mut self, id: LayoutId, scale_factor: f32) -> Option<StickyBox> {
+        let node = self.cache.nodes.get(node_key(id.0))?;
+        if node.style.position != crate::Position::Sticky {
+            return None;
+        }
+        let inset = node.style.inset.clone();
+        let rem_size = node.style.rem_size;
+        let parent = LayoutId::from(self.taffy.parent(id.0)?);
+        let parent_scrolls = self
+            .cache
+            .nodes
+            .get(node_key(parent.0))
+            .map(|node| Point {
+                x: node.style.overflow.x == crate::Overflow::Scroll,
+                y: node.style.overflow.y == crate::Overflow::Scroll,
+            })
+            .unwrap_or_default();
+
+        let bounds = self.layout_bounds(id, scale_factor);
+        let parent_bounds = self.layout_bounds(parent, scale_factor);
+        let logical = |value: f32| Pixels(value / scale_factor);
+        let margin = self.taffy.layout(id.0).expect(EXPECT_MESSAGE).margin;
+        let margin = Edges {
+            top: logical(margin.top),
+            right: logical(margin.right),
+            bottom: logical(margin.bottom),
+            left: logical(margin.left),
+        };
+        let parent_layout = self.taffy.layout(parent.0).expect(EXPECT_MESSAGE);
+        let (padding, border) = (parent_layout.padding, parent_layout.border);
+        let left = logical(padding.left + border.left);
+        let top = logical(padding.top + border.top);
+        let right = logical(padding.right + border.right);
+        let bottom = logical(padding.bottom + border.bottom);
+        let containing = Bounds {
+            origin: parent_bounds.origin + Point { x: left, y: top },
+            size: size(
+                (parent_bounds.size.width - left - right).max(Pixels(0.)),
+                (parent_bounds.size.height - top - bottom).max(Pixels(0.)),
+            ),
+        };
+        Some(StickyBox {
+            bounds,
+            margin,
+            inset,
+            rem_size,
+            containing,
+            parent_scrolls,
+        })
     }
 
     /// Treats any `auto` dimension of the given node's style as filling `size`.
@@ -820,6 +895,8 @@ layout_style! {
     flex_shrink: f32,
     grid_rows: Option<GridTemplate>,
     grid_cols: Option<GridTemplate>,
+    grid_row_tracks: Option<Vec<crate::GridTrack>>,
+    grid_col_tracks: Option<Vec<crate::GridTrack>>,
     grid_location: Option<crate::GridLocation>,
 }
 
@@ -875,7 +952,12 @@ impl LayoutStyle {
             overflow: self.overflow.into(),
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
             position: self.position.into(),
-            inset: self.inset.to_taffy(rem_size, scale_factor),
+            // A sticky node's insets are no relative offset; prepaint reads them.
+            inset: if self.position == crate::Position::Sticky {
+                <TaffyRect<taffy::style::LengthPercentageAuto> as taffy::style_helpers::TaffyAuto>::AUTO
+            } else {
+                self.inset.to_taffy(rem_size, scale_factor)
+            },
             size: self.size.to_taffy(rem_size, scale_factor),
             min_size: self.min_size.to_taffy(rem_size, scale_factor),
             max_size: self.max_size.to_taffy(rem_size, scale_factor),
@@ -893,8 +975,14 @@ impl LayoutStyle {
             flex_basis: self.flex_basis.to_taffy(rem_size, scale_factor),
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
-            grid_template_rows: to_grid_repeat(&self.grid_rows),
-            grid_template_columns: to_grid_repeat(&self.grid_cols),
+            grid_template_rows: match &self.grid_row_tracks {
+                Some(tracks) => to_grid_tracks(tracks, rem_size, scale_factor),
+                None => to_grid_repeat(&self.grid_rows),
+            },
+            grid_template_columns: match &self.grid_col_tracks {
+                Some(tracks) => to_grid_tracks(tracks, rem_size, scale_factor),
+                None => to_grid_repeat(&self.grid_cols),
+            },
             grid_row: self
                 .grid_location
                 .as_ref()
@@ -936,6 +1024,61 @@ impl ToTaffy<taffy::style::Dimension> for Length {
             Length::Auto => taffy::prelude::Dimension::auto(),
         }
     }
+}
+
+/// A track list as Taffy takes it, each track sized as given.
+fn to_grid_tracks<S: taffy::style::CheapCloneStr>(
+    tracks: &[crate::GridTrack],
+    rem_size: Pixels,
+    scale_factor: f32,
+) -> Vec<taffy::GridTemplateComponent<S>> {
+    use taffy::style::{MaxTrackSizingFunction, MinTrackSizingFunction, RepetitionCount};
+    use taffy::style_helpers::{TaffyAuto, TaffyMaxContent, TaffyMinContent};
+
+    let min = |size: crate::TrackSize| -> MinTrackSizingFunction {
+        match size {
+            crate::TrackSize::Length(length) => {
+                ToTaffy::<taffy::style::LengthPercentage>::to_taffy(&length, rem_size, scale_factor)
+                    .into()
+            }
+            // `fr` is no minimum; CSS takes it as `auto`.
+            crate::TrackSize::Fr(_) | crate::TrackSize::Auto => MinTrackSizingFunction::AUTO,
+            crate::TrackSize::MinContent => MinTrackSizingFunction::MIN_CONTENT,
+            crate::TrackSize::MaxContent => MinTrackSizingFunction::MAX_CONTENT,
+        }
+    };
+    let max = |size: crate::TrackSize| -> MaxTrackSizingFunction {
+        match size {
+            crate::TrackSize::Length(length) => {
+                ToTaffy::<taffy::style::LengthPercentage>::to_taffy(&length, rem_size, scale_factor)
+                    .into()
+            }
+            crate::TrackSize::Fr(flex) => taffy::style_helpers::fr(flex),
+            crate::TrackSize::Auto => MaxTrackSizingFunction::AUTO,
+            crate::TrackSize::MinContent => MaxTrackSizingFunction::MIN_CONTENT,
+            crate::TrackSize::MaxContent => MaxTrackSizingFunction::MAX_CONTENT,
+        }
+    };
+    let sizing = |track: &crate::TrackSizing| -> taffy::style::TrackSizingFunction {
+        taffy::geometry::MinMax {
+            min: min(track.min),
+            max: max(track.max),
+        }
+    };
+    tracks
+        .iter()
+        .map(|track| match track {
+            crate::GridTrack::Single(track) => taffy::GridTemplateComponent::Single(sizing(track)),
+            crate::GridTrack::Repeat(count, repeated) => {
+                let count = match count {
+                    crate::GridRepeat::Count(count) => RepetitionCount::Count(*count),
+                    crate::GridRepeat::AutoFill => RepetitionCount::AutoFill,
+                    crate::GridRepeat::AutoFit => RepetitionCount::AutoFit,
+                };
+                taffy::style_helpers::repeat(count, repeated.iter().map(sizing).collect())
+            }
+        })
+        .collect()
 }
 
 impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
