@@ -1461,6 +1461,75 @@ mod tests {
         });
     }
 
+    #[crate::test]
+    fn keep_all_text_element_does_not_break_between_hangul(cx: &mut crate::TestAppContext) {
+        use crate::{ParentElement as _, Styled as _, WordBreak};
+
+        let window = cx.add_empty_window();
+        let text = "가나다라마바사 아자차카타파하 가나다라마바사";
+        let is_hangul = |c: char| matches!(c as u32, 0xAC00..=0xD7AF);
+        // Draws the text in a div of `width` with the given word break and returns the
+        // (before, after) characters around each wrap boundary of the painted lines.
+        let mut wrap_neighbours = |word_break: WordBreak, width: f32| {
+            let styled = StyledText::new(text);
+            let layout = styled.layout().clone();
+            window.draw(
+                crate::point(crate::px(0.), crate::px(0.)),
+                crate::size(crate::px(400.), crate::px(400.)),
+                move |_, _| {
+                    let div = crate::div().w(crate::px(width));
+                    let div = match word_break {
+                        WordBreak::Normal => div.word_break_normal(),
+                        WordBreak::KeepAll => div.word_break_keep_all(),
+                    };
+                    div.child(styled).into_any_element()
+                },
+            );
+            let measured = layout.0.borrow();
+            let measured = measured.as_ref().expect("the text should be laid out");
+            let mut neighbours = Vec::new();
+            for line in measured.lines.iter() {
+                for boundary in line.layout.wrap_boundaries() {
+                    let run = &line.layout.unwrapped_layout.runs[boundary.run_ix];
+                    let ix = run.glyphs[boundary.glyph_ix].index;
+                    neighbours.push((
+                        line.text[..ix].chars().next_back(),
+                        line.text[ix..].chars().next(),
+                    ));
+                }
+            }
+            neighbours
+        };
+        let between_hangul = |(before, after): &(Option<char>, Option<char>)| {
+            matches!((before, after), (Some(b), Some(a)) if is_hangul(*b) && is_hangul(*a))
+        };
+
+        // Narrow the width until Normal breaks between two syllables, so the control case
+        // exercises the property at a width this font actually wraps.
+        let mut width = 200.;
+        let control = loop {
+            let control = wrap_neighbours(WordBreak::Normal, width);
+            if control.iter().any(between_hangul) || width <= 40. {
+                break control;
+            }
+            width -= 5.;
+        };
+        assert!(
+            control.iter().any(between_hangul),
+            "Normal should break between Hangul syllables at some width down to 40px"
+        );
+
+        let keep_all = wrap_neighbours(WordBreak::KeepAll, width);
+        assert!(
+            !keep_all.is_empty(),
+            "KeepAll should still wrap at spaces at {width}px"
+        );
+        assert!(
+            !keep_all.iter().any(between_hangul),
+            "KeepAll broke between Hangul syllables at {width}px: {keep_all:?}"
+        );
+    }
+
     #[test]
     fn test_into_element_for() {
         use crate::{ParentElement as _, SharedString, div};
