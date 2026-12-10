@@ -331,12 +331,16 @@ impl CosmicTextSystemState {
             let Some(properties) = self.font_match_properties(font_id) else {
                 continue;
             };
-            let primary_attributes =
-                properties.attributes(font_id, &properties.primary_family_name);
+            let primary_attributes = properties.attributes(
+                font_id,
+                &properties.primary_family_name,
+                gpui::Pixels::ZERO,
+            );
             self.font_system.get_font_matches(&primary_attributes);
 
             for (fallback_id, fallback_name) in &*properties.fallback_chain {
-                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
+                let fallback_attributes =
+                    properties.attributes(*fallback_id, fallback_name, gpui::Pixels::ZERO);
                 self.font_system.get_font_matches(&fallback_attributes);
             }
         }
@@ -1604,7 +1608,14 @@ mod tests {
             ..Default::default()
         }];
 
-        let lines = window_text_system.shape_text(text, gpui::px(14.0), &runs, None, None)?;
+        let lines = window_text_system.shape_text(
+            text,
+            gpui::px(14.0),
+            &runs,
+            None,
+            None,
+            gpui::WordBreak::Normal,
+        )?;
 
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1].len(), "\u{05d0}\u{001c}A".len());
@@ -1837,8 +1848,14 @@ mod tests {
             font: gpui::font("IBM Plex Sans"),
             ..Default::default()
         }];
-        let lines =
-            window_text_system.shape_text(text, gpui::px(14.), &runs, Some(gpui::px(4.)), None)?;
+        let lines = window_text_system.shape_text(
+            text,
+            gpui::px(14.),
+            &runs,
+            Some(gpui::px(4.)),
+            None,
+            gpui::WordBreak::Normal,
+        )?;
         let line = &lines[0];
         let width = line.unwrapped_layout.width;
         let boundary_glyph = |row: usize| {

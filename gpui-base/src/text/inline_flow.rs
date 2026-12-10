@@ -2822,6 +2822,7 @@ mod tests {
                             &[style.to_run(text.len())],
                             Some(width),
                             None,
+                            gpui::WordBreak::Normal,
                         )
                         .unwrap();
                     let line = &lines[0];
