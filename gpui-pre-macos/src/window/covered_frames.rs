@@ -11,8 +11,8 @@
 use core_foundation::base::TCFType;
 use core_foundation::date::CFAbsoluteTimeGetCurrent;
 use core_foundation::runloop::{
-    CFRunLoop, CFRunLoopTimer, CFRunLoopTimerContext, CFRunLoopTimerInvalidate,
-    CFRunLoopTimerRef, CFRunLoopTimerSetNextFireDate, kCFRunLoopCommonModes,
+    CFRunLoop, CFRunLoopTimer, CFRunLoopTimerContext, CFRunLoopTimerInvalidate, CFRunLoopTimerRef,
+    CFRunLoopTimerSetNextFireDate, kCFRunLoopCommonModes,
 };
 use std::{
     cell::Cell,
@@ -84,8 +84,19 @@ impl CoveredFrames {
         }
     }
 
-    /// Asks for a frame.
-    pub(crate) fn wake(&self) {}
+    /// Asks for a frame. While the window is covered and no frame is armed,
+    /// arms one for a refresh after the start of the last frame, or at once
+    /// when that has passed; otherwise does nothing.
+    pub(crate) fn wake(&self) {
+        let pacing = &self.pacing;
+        if !pacing.covered.get() || pacing.armed.replace(true) {
+            return;
+        }
+        let delay = pacing.last_frame.get().map_or(Duration::ZERO, |began| {
+            pacing.interval.get().saturating_sub(began.elapsed())
+        });
+        self.set_fire_in(delay.as_secs_f64());
+    }
 
     /// Records the start of a frame, from whatever source drew it.
     pub(crate) fn frame_began(&self) {
@@ -190,6 +201,33 @@ mod tests {
         assert!(run_until_frame(BOUND), "no frame within {BOUND:?}");
         assert!(began.elapsed() >= interval - Duration::from_millis(2));
         assert_eq!(frames.get(), 1);
+    }
+
+    #[test]
+    fn a_frame_asked_for_by_a_covered_frame_draws_next() {
+        // An animation asks for its next frame while drawing one.
+        let frames = Rc::new(Cell::new(0));
+        let covered: Rc<Cell<Option<Rc<CoveredFrames>>>> = Rc::default();
+        let timer = Rc::new(CoveredFrames::new(&CFRunLoop::get_current(), {
+            let frames = frames.clone();
+            let covered = covered.clone();
+            move || {
+                frames.set(frames.get() + 1);
+                if frames.get() < 3 {
+                    let timer = covered.take().expect("the timer");
+                    timer.wake();
+                    covered.set(Some(timer));
+                } else {
+                    CFRunLoop::get_current().stop();
+                }
+            }
+        }));
+        covered.set(Some(timer.clone()));
+        timer.set_covered(true, Duration::from_millis(10));
+        timer.wake();
+        assert!(run_until_frame(BOUND), "no third frame within {BOUND:?}");
+        assert_eq!(frames.get(), 3);
+        covered.take();
     }
 
     #[test]

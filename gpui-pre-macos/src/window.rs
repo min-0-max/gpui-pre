@@ -14,12 +14,14 @@ use gpui::{
     Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
     SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px,
+    refresh_interval_from_hz, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
 
 use core_foundation::base::{CFRelease, CFTypeRef};
+use core_foundation::runloop::CFRunLoop;
 use core_foundation_sys::base::CFEqual;
 use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
 use core_graphics::display::CGDirectDisplayID;
@@ -50,8 +52,8 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSInteger, NSNotFound, NSObjectProtocol, NSOperatingSystemVersion, NSPoint,
+    NSProcessInfo, NSRect, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
@@ -75,6 +77,8 @@ use std::{
 
 mod covered_frames;
 mod native_views;
+
+use covered_frames::CoveredFrames;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
 
@@ -667,6 +671,8 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
+    /// Draws the frames GPUI asks for while the window is covered.
+    covered_frames: Rc<CoveredFrames>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -880,11 +886,13 @@ impl MacWindowState {
     }
 
     fn start_display_link(&mut self) {
-        if !self
+        let visible = self
             .native_window()
             .occlusionState()
-            .contains(NSWindowOcclusionState::Visible)
-        {
+            .contains(NSWindowOcclusionState::Visible);
+        self.covered_frames
+            .set_covered(!visible, self.refresh_interval());
+        if !visible {
             self.stop_display_link();
             return;
         }
@@ -906,6 +914,15 @@ impl MacWindowState {
                     .log_err();
             }
         }
+    }
+
+    /// The refresh interval of the window's screen.
+    fn refresh_interval(&self) -> Duration {
+        self.native_window()
+            .screen()
+            .filter(|screen| screen.respondsToSelector(sel!(maximumFramesPerSecond)))
+            .and_then(|screen| refresh_interval_from_hz(screen.maximumFramesPerSecond() as f64))
+            .unwrap_or(covered_frames::DEFAULT_REFRESH_INTERVAL)
     }
 
     fn stop_display_link(&mut self) {
@@ -1012,6 +1029,8 @@ pub(crate) struct MacWindow(
     /// The view link's frame waker, kept outside the lock so waking never
     /// waits on it. `None` when a `CVDisplayLink` paces frames.
     Option<Rc<DisplayLinkFrames>>,
+    /// The covered window's frame waker, outside the lock for the same reason.
+    Rc<CoveredFrames>,
 );
 
 impl MacWindow {
@@ -1143,6 +1162,7 @@ impl MacWindow {
 
             let native_view_ptr = NonNull::new_unchecked(native_view);
             let mut view_link = None;
+            let mut covered_frames = None;
             let state = Rc::new_cyclic(|weak_state| {
                 let frames = is_macos_version_at_least(NSOperatingSystemVersion {
                     majorVersion: 14,
@@ -1173,6 +1193,15 @@ impl MacWindow {
                     None => FrameSource::DisplayLink(None),
                 };
                 view_link = frames;
+                let covered = Rc::new(CoveredFrames::new(&CFRunLoop::get_main(), {
+                    let weak_state = weak_state.clone();
+                    move || {
+                        if let Some(window_state) = weak_state.upgrade() {
+                            covered_frame(&window_state);
+                        }
+                    }
+                }));
+                covered_frames = Some(covered.clone());
                 Mutex::new(MacWindowState {
                     handle,
                     foreground_executor,
@@ -1184,6 +1213,7 @@ impl MacWindow {
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
+                    covered_frames: covered,
                     renderer,
                     request_frame_callback: None,
                     event_callback: None,
@@ -1230,7 +1260,8 @@ impl MacWindow {
                     native_views: native_views::NativeViews::default(),
                 })
             });
-            let mut window = Self(state, marker, view_link);
+            let covered_frames = covered_frames.expect("covered frames are made with the state");
+            let mut window = Self(state, marker, view_link, covered_frames);
 
             (*native_window)
                 .class()
@@ -2240,13 +2271,18 @@ impl PlatformWindow for MacWindow {
         if let Some(view_link) = &self.2 {
             view_link.wake();
         }
+        self.3.wake();
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let view_link = Rc::downgrade(self.2.as_ref()?);
+        let view_link = self.2.as_ref().map(Rc::downgrade);
+        let covered_frames = Rc::downgrade(&self.3);
         Some(Rc::new(move || {
-            if let Some(view_link) = view_link.upgrade() {
+            if let Some(view_link) = view_link.as_ref().and_then(Weak::upgrade) {
                 view_link.wake();
+            }
+            if let Some(covered_frames) = covered_frames.upgrade() {
+                covered_frames.wake();
             }
         }))
     }
@@ -2300,6 +2336,10 @@ impl PlatformWindow for MacWindow {
                     "kind": "CVDisplayLink",
                     "attached": false,
                 }),
+            },
+            "covered_frames": {
+                "covered": state.covered_frames.is_covered(),
+                "armed": state.covered_frames.is_armed(),
             },
             "renderer": {
                 "presents_with_transaction": state.renderer.presents_with_transaction(),
@@ -3288,6 +3328,15 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         lock.start_display_link();
     } else {
         lock.stop_display_link();
+        lock.covered_frames
+            .set_covered(true, lock.refresh_interval());
+        // A frame asked for before the window was covered, which the stopped
+        // link no longer draws, is drawn by the covered window's timer.
+        if let FrameSource::View(frames) = &lock.frame_source
+            && frames.has_pending_wake()
+        {
+            lock.covered_frames.wake();
+        }
     }
     drop(lock);
     // The only visibility source: AppKit posts this for covering, minimizing,
@@ -3607,6 +3656,7 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     if let Some(mut callback) = lock.request_frame_callback.take() {
+        lock.covered_frames.frame_began();
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
         drop(lock);
@@ -3631,6 +3681,7 @@ extern "C" fn step(view: *mut c_void) {
     let mut lock = window_state.lock();
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
+        lock.covered_frames.frame_began();
         let signal = match &lock.frame_source {
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
             _ => None,
@@ -3660,6 +3711,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    lock.covered_frames.frame_began();
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
@@ -3669,6 +3721,27 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     });
     window_state.lock().request_frame_callback = Some(callback);
     frames.end_frame();
+    native_views::check_pointer_after_frame(window_state);
+}
+
+/// Draws a frame GPUI asked for while the window is covered, when the
+/// covered window's timer fires.
+fn covered_frame(window_state: &Rc<Mutex<MacWindowState>>) {
+    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+    let mut lock = window_state.lock();
+    if lock.closed.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(mut callback) = lock.request_frame_callback.take() else {
+        return;
+    };
+    drop(lock);
+    callback(RequestFrameOptions {
+        signal_at,
+        signal_source: FrameRequestSource::LocalSchedule,
+        ..Default::default()
+    });
+    window_state.lock().request_frame_callback = Some(callback);
     native_views::check_pointer_after_frame(window_state);
 }
 
