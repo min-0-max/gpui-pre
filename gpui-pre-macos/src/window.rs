@@ -73,6 +73,7 @@ use std::{
     time::Duration,
 };
 
+mod covered_frames;
 mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
