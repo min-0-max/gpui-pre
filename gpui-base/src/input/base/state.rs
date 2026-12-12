@@ -1009,8 +1009,13 @@ impl<M: InputModeKind> InputBaseState<M> {
             cx.observe_window_activation(window, |input, window, cx| {
                 if !window.is_window_active() {
                     input.cancel_mouse_gesture(cx);
-                }
-                if window.is_window_active() {
+                    let focus_handle = input.focus_handle.clone();
+                    if focus_handle.is_focused(window) {
+                        input.blink_cursor.update(cx, |blink_cursor, cx| {
+                            blink_cursor.hold_visible(cx);
+                        });
+                    }
+                } else {
                     let focus_handle = input.focus_handle.clone();
                     if focus_handle.is_focused(window) {
                         input.blink_cursor.update(cx, |blink_cursor, cx| {
@@ -4320,10 +4325,16 @@ impl<M: InputModeKind> InputBaseState<M> {
             && window.is_window_active()
     }
 
-    fn on_focus(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.blink_cursor.update(cx, |cursor, cx| {
-            cursor.start(cx);
-        });
+    fn on_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.blink_cursor.update(cx, |cursor, cx| {
+                cursor.start(cx);
+            });
+        } else {
+            self.blink_cursor.update(cx, |cursor, cx| {
+                cursor.hold_visible(cx);
+            });
+        }
         cx.emit(InputEvent::Focus);
     }
 
@@ -7167,6 +7178,43 @@ mod tests {
                 f(crate::input::InputState::new(window, cx))
             })
         }
+    }
+
+    #[gpui::test]
+    fn focused_input_blink_stops_when_window_deactivates_and_restarts(cx: &mut TestAppContext) {
+        let view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        cx.update(|window, _| window.activate_window());
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        cx.run_until_parked();
+        assert!(input.read_with(&cx, |input, cx| input.blink_cursor.read(cx).visible()));
+
+        let interval = std::time::Duration::from_millis(500);
+        cx.executor().advance_clock(interval);
+        cx.run_until_parked();
+        assert!(!input.read_with(&cx, |input, cx| input.blink_cursor.read(cx).visible()));
+
+        let notifications = Rc::new(Cell::new(0usize));
+        let count = notifications.clone();
+        let _observer = cx.update(|_, cx| cx.observe(&input, move |_, _| count.set(count.get() + 1)));
+        cx.run_until_parked();
+        cx.deactivate_window();
+        let notifications_after_deactivation = notifications.get();
+        assert!(input.read_with(&cx, |input, cx| input.blink_cursor.read(cx).visible()));
+
+        cx.executor().advance_clock(interval * 6);
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), notifications_after_deactivation);
+        assert!(input.read_with(&cx, |input, cx| input.blink_cursor.read(cx).visible()));
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.executor().advance_clock(interval);
+        cx.run_until_parked();
+        assert!(!input.read_with(&cx, |input, cx| input.blink_cursor.read(cx).visible()));
+        assert!(notifications.get() > notifications_after_deactivation);
     }
 
     /// Sends one trackpad packet straight to the input.

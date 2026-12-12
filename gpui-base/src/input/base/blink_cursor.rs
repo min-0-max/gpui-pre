@@ -129,6 +129,14 @@ impl BlinkCursor {
         self.set_visible(false, cx);
     }
 
+    pub(crate) fn hold_visible(&mut self, cx: &mut Context<Self>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.last_activity = None;
+        self.paused = false;
+        self._task = Task::ready(());
+        self.set_visible(true, cx);
+    }
+
     pub(crate) fn pause(&mut self, cx: &mut Context<Self>) {
         if self.last_activity.is_none() {
             return;
@@ -237,6 +245,26 @@ mod tests {
         advance(cx, Duration::from_secs(3));
 
         assert_eq!(cursor.read_with(cx, |cursor, _| cursor.visible()), visible);
+        assert!(cursor.read_with(cx, |cursor, _| cursor._task.is_ready()));
+        assert_eq!(notifications.get(), 0);
+    }
+
+    #[gpui::test]
+    fn holding_a_cursor_visible_ends_the_blink_loop(cx: &mut TestAppContext) {
+        let cursor = cx.new(BlinkCursor::new);
+        cursor.update(cx, |cursor, cx| cursor.start(cx));
+        cx.run_until_parked();
+        cursor.update(cx, |cursor, cx| cursor.hold_visible(cx));
+        cx.run_until_parked();
+
+        let notifications = Rc::new(Cell::new(0usize));
+        let count = notifications.clone();
+        let _observer = cx.update(|cx| cx.observe(&cursor, move |_, _| count.set(count.get() + 1)));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+
+        assert!(cursor.read_with(cx, |cursor, _| cursor.visible()));
         assert!(cursor.read_with(cx, |cursor, _| cursor._task.is_ready()));
         assert_eq!(notifications.get(), 0);
     }
