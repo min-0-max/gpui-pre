@@ -969,6 +969,17 @@ mod tests {
     };
     use std::rc::Rc;
 
+    #[test]
+    fn line_box_baseline_offset_uses_font_metrics() {
+        let text_system = TextSystem::new(Arc::new(crate::NoopTextSystem::new()));
+        let font_id = text_system.resolve_font(&font("known-test-font"));
+        let offset = text_system.baseline_offset(font_id, px(10.), px(13.));
+
+        // NoopTextSystem supplies ascent 10.25 and descent 2.75 at 10px.
+        assert_eq!(offset, px(10.25));
+        assert_eq!((offset.0 * 2.).round(), 21.);
+    }
+
     /// Helper: build a ShapedLine from glyph descriptors without the platform text system.
     /// Each glyph is described as (byte_index, x_position).
     fn make_shaped_line(
