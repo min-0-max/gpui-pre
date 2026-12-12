@@ -1842,7 +1842,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
         self.blink_cursor.update(cx, |cursor, cx| {
-            cursor.start(cx);
+            if window.is_window_active() {
+                cursor.start(cx);
+            } else {
+                cursor.hold_visible(cx);
+            }
         });
     }
 
@@ -5867,13 +5871,17 @@ mod tests {
     #[gpui::test]
     fn a_disabled_input_dims_unless_its_caller_switches_the_dim_off(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        let (state, cx) = cx.add_window_view(|window, cx| crate::input::InputState::new(window, cx));
+        let (state, cx) =
+            cx.add_window_view(|window, cx| crate::input::InputState::new(window, cx));
         state.update(cx, |state, cx| {
             assert!(!state.dims_disabled(), "an enabled input draws no dim");
             state.set_disabled(true, cx);
             assert!(state.dims_disabled(), "a disabled input dims by default");
             state.set_disabled_dim(false, cx);
-            assert!(!state.dims_disabled(), "a caller whose box dims switches the dim off");
+            assert!(
+                !state.dims_disabled(),
+                "a caller whose box dims switches the dim off"
+            );
             assert!(state.disabled, "the switch keeps the input disabled");
             state.set_disabled_dim(true, cx);
             assert!(state.dims_disabled(), "the switch turns the dim back on");
@@ -7198,11 +7206,15 @@ mod tests {
 
         let notifications = Rc::new(Cell::new(0usize));
         let count = notifications.clone();
-        let _observer = cx.update(|_, cx| cx.observe(&input, move |_, _| count.set(count.get() + 1)));
+        let _observer =
+            cx.update(|_, cx| cx.observe(&input, move |_, _| count.set(count.get() + 1)));
         cx.run_until_parked();
-        cx.deactivate_window();
+        cx.update(|window, _| window.deactivate_window());
+        cx.run_until_parked();
         let notifications_after_deactivation = notifications.get();
         assert!(input.read_with(&cx, |input, cx| input.blink_cursor.read(cx).visible()));
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        cx.run_until_parked();
 
         cx.executor().advance_clock(interval * 6);
         cx.run_until_parked();
